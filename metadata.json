@@ -1,0 +1,6 @@
+{
+  "name": "Nabrany 2-78 Incident",
+  "description": "3D sci-fi survival horror aboard the Nabrany 2-78 spaceship. Teleport aboard, inspect the Camera Room, evade key-shaped aliens, and survive the 30-second escape pod launch.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

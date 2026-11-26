@@ -417,3 +417,106 @@ export function createSetupTerminalModel(): {
 
   return { group, screenMesh, beacon };
 }
+
+export interface GatlingGunRig {
+  group: THREE.Group;
+  barrelCluster: THREE.Group;
+  muzzleFlash: THREE.Mesh;
+}
+
+export function createGatlingGunModel(): GatlingGunRig {
+  const group = new THREE.Group();
+
+  const gunMetal = new THREE.MeshStandardMaterial({
+    color: 0x334155,
+    metalness: 0.88,
+    roughness: 0.28,
+  });
+  const darkReceiver = new THREE.MeshStandardMaterial({
+    color: 0x111827,
+    metalness: 0.78,
+    roughness: 0.42,
+  });
+  const brassMat = new THREE.MeshStandardMaterial({
+    color: 0xd97706,
+    metalness: 0.85,
+    roughness: 0.25,
+  });
+  const ammoMat = new THREE.MeshStandardMaterial({
+    color: 0xf97316,
+    emissive: 0x9a3412,
+    emissiveIntensity: 0.35,
+    metalness: 0.5,
+    roughness: 0.35,
+  });
+
+  // Main receiver housing
+  const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.2, 0.42), darkReceiver);
+  receiver.position.set(0, 0, 0.05);
+  receiver.castShadow = true;
+  group.add(receiver);
+
+  // Rear motor pack & top carry handle
+  const motor = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.09, 0.16, 12), gunMetal);
+  motor.rotation.x = Math.PI / 2;
+  motor.position.set(0, 0.01, 0.32);
+  group.add(motor);
+
+  const handleTop = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.035, 0.22), brassMat);
+  handleTop.position.set(0, 0.15, 0.03);
+  group.add(handleTop);
+  const handlePostF = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.07, 0.035), darkReceiver);
+  handlePostF.position.set(0, 0.12, -0.06);
+  group.add(handlePostF);
+  const handlePostR = handlePostF.clone();
+  handlePostR.position.z = 0.12;
+  group.add(handlePostR);
+
+  // Side ammo drum
+  const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.14, 16), ammoMat);
+  drum.rotation.z = Math.PI / 2;
+  drum.position.set(-0.14, -0.06, 0.04);
+  drum.castShadow = true;
+  group.add(drum);
+
+  // 6-barrel rotating cluster pointing toward -Z
+  const barrelCluster = new THREE.Group();
+  barrelCluster.position.set(0, 0.01, -0.16);
+  group.add(barrelCluster);
+
+  const barrelGeo = new THREE.CylinderGeometry(0.017, 0.017, 0.66, 8);
+  const ringCount = 6;
+  const radius = 0.052;
+  for (let i = 0; i < ringCount; i++) {
+    const ang = (i / ringCount) * Math.PI * 2;
+    const barrel = new THREE.Mesh(barrelGeo, gunMetal);
+    barrel.rotation.x = Math.PI / 2;
+    barrel.position.set(Math.cos(ang) * radius, Math.sin(ang) * radius, -0.33);
+    barrel.castShadow = true;
+    barrelCluster.add(barrel);
+  }
+
+  // Brass rotary clamp rings
+  [-0.24, -0.56].forEach((zOff) => {
+    const clamp = new THREE.Mesh(new THREE.CylinderGeometry(0.076, 0.076, 0.04, 14), brassMat);
+    clamp.rotation.x = Math.PI / 2;
+    clamp.position.set(0, 0, zOff);
+    barrelCluster.add(clamp);
+  });
+
+  // Muzzle flash cone (toggled on while firing)
+  const muzzleFlash = new THREE.Mesh(
+    new THREE.ConeGeometry(0.11, 0.34, 8),
+    new THREE.MeshBasicMaterial({
+      color: 0xfef08a,
+      transparent: true,
+      opacity: 0.9,
+    })
+  );
+  muzzleFlash.rotation.x = -Math.PI / 2;
+  muzzleFlash.position.set(0, 0.01, -0.96);
+  muzzleFlash.visible = false;
+  group.add(muzzleFlash);
+
+  return { group, barrelCluster, muzzleFlash };
+}

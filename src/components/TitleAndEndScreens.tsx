@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Monitor, Play, RotateCcw, ShieldAlert, Smartphone, Trophy } from 'lucide-react';
 import { ControlMode, HudSnapshot } from '../game/types';
+import { DeceasedPhoto } from './DeceasedPhoto';
 
 interface TitleAndEndScreensProps {
   hud: HudSnapshot;
@@ -13,6 +14,20 @@ export const TitleAndEndScreens: React.FC<TitleAndEndScreensProps> = ({
   onStart,
   onSetControlMode,
 }) => {
+  const [showDeadPhoto, setShowDeadPhoto] = useState(false);
+
+  useEffect(() => {
+    if (hud.phase !== 'DEAD' || !hud.playerDeceased) {
+      setShowDeadPhoto(false);
+      return;
+    }
+    setShowDeadPhoto(true);
+    const timer = window.setTimeout(() => {
+      setShowDeadPhoto(false);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [hud.phase, hud.playerDeceased]);
+
   if (hud.phase === 'TITLE') {
     const isMobile = hud.controlMode === 'MOBILE';
     return (
@@ -101,21 +116,64 @@ export const TitleAndEndScreens: React.FC<TitleAndEndScreensProps> = ({
   }
 
   if (hud.phase === 'DEAD') {
+    const pd = hud.playerDeceased;
     return (
-      <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#120406]/85 p-6">
-        <div className="w-full max-w-md rounded-xl border border-red-500/70 bg-[#16070a]/95 p-7 text-center shadow-2xl">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-red-500/50 bg-red-950/60 text-red-400">
-            <ShieldAlert className="h-6 w-6" />
+      <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#120406]/85 p-4 sm:p-6 overflow-y-auto">
+        <div className="w-full max-w-xl rounded-xl border border-red-500/70 bg-[#16070a]/95 p-6 sm:p-8 text-center shadow-2xl">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-red-500/50 bg-red-950/60 text-red-400">
+            <ShieldAlert className="h-5 w-5" />
           </div>
-          <h2 className="font-display mt-4 text-3xl font-bold text-white">You Died</h2>
-          <p className="mt-2 text-sm leading-relaxed text-red-200">{hud.deathReason}</p>
-          <div className="font-mono-tabular mt-4 text-xs text-slate-400">
+          <h2 className="font-display mt-3 text-3xl font-bold text-white">You Died</h2>
+
+          {pd && showDeadPhoto && (
+            <div className="mt-4 flex flex-col items-center rounded-xl border border-red-900/70 bg-[#0d0406]/90 p-4 text-center">
+              <div className="flex flex-wrap items-center justify-center gap-4">
+                <DeceasedPhoto
+                  personIndex={pd.index}
+                  name={pd.name}
+                  suitColor={pd.suitColor}
+                  className="h-52 w-44 sm:h-60 sm:w-48 shrink-0"
+                />
+
+                {pd.snapshotDataUrl && (
+                  <div className="relative h-52 w-56 sm:h-60 sm:w-64 shrink-0 overflow-hidden rounded border border-red-500/70 bg-black shadow-lg">
+                    <img
+                      src={pd.snapshotDataUrl}
+                      alt="Final helmet cam frame at time of death"
+                      className="h-full w-full object-cover grayscale-[45%] contrast-125"
+                    />
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-red-950/25">
+                      <span className="-rotate-12 border-2 border-red-400 bg-red-950/75 px-3 py-1 font-display text-base font-extrabold tracking-widest text-red-200">
+                        DECEASED
+                      </span>
+                    </div>
+                    <div className="pointer-events-none absolute bottom-0 inset-x-0 bg-black/80 px-2 py-1 text-[10px] font-mono-tabular text-red-200">
+                      CAM-REC // {pd.room.toUpperCase()}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-3">
+                <div className="text-[11px] font-bold tracking-wider text-red-400">
+                  PERSONNEL FILE // DECEASED
+                </div>
+                <div className="font-display text-lg font-bold text-white">
+                  {pd.name} · {pd.role}
+                </div>
+                <div className="text-xs text-slate-400">Sector: {pd.room}</div>
+              </div>
+            </div>
+          )}
+
+          <p className="mt-3 text-sm leading-relaxed text-red-200">{hud.deathReason}</p>
+          <div className="font-mono-tabular mt-3 text-xs text-slate-400">
             Mission Duration: {hud.elapsedTime.toFixed(1)}s
           </div>
           <button
             type="button"
             onClick={onStart}
-            className="mt-6 inline-flex items-center gap-2 rounded-lg bg-red-500 px-6 py-3 text-sm font-bold text-white transition-colors hover:bg-red-400 whitespace-nowrap shrink-0"
+            className="mt-5 inline-flex items-center gap-2 rounded-lg bg-red-500 px-6 py-3 text-sm font-bold text-white transition-colors hover:bg-red-400 whitespace-nowrap shrink-0"
           >
             <RotateCcw className="h-4 w-4" />
             <span>Try Again</span>

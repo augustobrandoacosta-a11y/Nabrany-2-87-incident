@@ -2,12 +2,15 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { createKeyAlienModel, KeyAlienRig } from './models/KeyAlienModel';
 import { InstancedCrewManager } from './models/InstancedCrewManager';
+import { InstancedKeyAlienManager } from './models/InstancedKeyAlienManager';
+import { createGatlingGunModel, GatlingGunRig } from './models/CrewAndShipModels';
 import { buildGameWorld, ShipWaypoint, WallAABB, WorldRefs } from './world/shipLayout';
 import { createContactShadowTexture, createKeyEyeTexture } from './world/textures';
 import { soundEngine } from './audio/soundEngine';
 import {
   ControlMode,
   CrewStatus,
+  DeceasedPhotoData,
   DialogueKind,
   GamePhase,
   GrabberKind,
@@ -23,21 +26,55 @@ const _moveDir = new THREE.Vector3();
 const _toTarget = new THREE.Vector3();
 const _playerHead = new THREE.Vector3();
 const _rayDir = new THREE.Vector3();
+const _muzzleWorld = new THREE.Vector3();
+const _tracerStart = new THREE.Vector3();
+const _tracerEnd = new THREE.Vector3();
 
 interface KeyAlienActor {
   id: string;
-  rig: KeyAlienRig;
+  index: number;
   pos: THREE.Vector3;
   yaw: number;
   speed: number;
+  hp: number;
+  maxHp: number;
   stunTimer: number;
   chantTimer: number;
   stabTimer: number;
+  phaseOffset: number;
   targetWaypointId: string;
   repathTimer: number;
 }
 
+interface TracerBolt {
+  line: THREE.Line;
+  life: number;
+}
+
 const CREW_COUNT = 100;
+const KEY_ALIEN_COUNT = 68;
+
+const CREW_SUIT_HEXES = ['#0284c7', '#d97706', '#059669', '#475569', '#0ea5e9'];
+const CREW_ROLES = [
+  'Surveillance Tech',
+  'Reactor Engineer',
+  'Navigation Officer',
+  'Flight Medic',
+  'Deck Specialist',
+  'Propulsion Tech',
+  'Comms Operator',
+  'EVA Specialist',
+];
+
+const PEACEFUL_DIALOGUES = [
+  'Smooth flight so far! Anyone want coffee in the mess hall?',
+  'Look out the viewport—Nabrany 2-78 looks incredible from here!',
+  'All decks green and peaceful. Best crew in the fleet!',
+  'Music is playing in the lounge and snacks are stocked—life is good!',
+  'Just cruising through warp—nothing beats a calm trip like this!',
+  'Almost at Nabrany 2-78 Planet! Easiest expedition ever.',
+  'Everyone is having a great time in the hub—glad to be aboard!',
+];
 
 const CHASE_DIALOGUES = [
   'Wait—what is that key creature?! Help!',
@@ -60,6 +97,8 @@ const KILL_DIALOGUES = [
 interface CrewActor {
   index: number;
   name: string;
+  role: string;
+  suitColor: string;
   status: CrewStatus;
   pos: THREE.Vector3;
   yaw: number;
@@ -70,6 +109,9 @@ interface CrewActor {
   usingCamsTimer: number;
   camCooldown: number;
   infectCooldown: number;
+  hasGatling: boolean;
+  armoryProgress: number;
+  gatlingCooldown: number;
 }
 
 export class NabranyEngine {
@@ -107,6 +149,11 @@ export class NabranyEngine {
   private transmissionAlert: HudSnapshot['transmissionAlert'] = null;
   private transmissionClearTimer = 0;
   private transmissionCounter = 0;
+  private recentDeceased: DeceasedPhotoData | null = null;
+  private recentDeceasedTimeoutId: number | null = null;
+  private deceasedPhotoCooldown = 0;
+  private deceasedCounter = 0;
+  private playerDeceased: DeceasedPhotoData | null = null;
   private deathReason = '';
   private elapsedTime = 0;
   private hudEmitAccum = 0;
@@ -130,10 +177,15 @@ export class NabranyEngine {
 
   // Actors & Grab/Stab State
   private keyAliens: KeyAlienActor[] = [];
+  private instancedKeys!: InstancedKeyAlienManager;
+  private heroGrabRig!: KeyAlienRig;
+  private nearestKeyLights: THREE.PointLight[] = [];
   private crewActors: CrewActor[] = [];
   private instancedCrew!: InstancedCrewManager;
   private possessionAlertCooldown = 0;
   private chaseDialogueCooldown = 0;
+  private peacefulDialogueCooldown = 0;
+  private peacefulDialogueIdx = 0;
   private camReportCooldown = 0;
   private anyCrewUsingCams = false;
   private grabbedByPos = new THREE.Vector3();
@@ -149,6 +201,20 @@ export class NabranyEngine {
   private readonly stabDuration = 1.35;
   private stabSoundPlayed = false;
   private pendingDeathReason = '';
+
+  // Armory & Gatling Gun State
+  private playerGatlingRig!: GatlingGunRig;
+  private playerHasGatling = false;
+  private gatlingAssemblyStep = 0;
+  private gatlingAmmo = 200;
+  private readonly gatlingMaxAmmo = 200;
+  private gatlingReloadTimer = 0;
+  private gatlingFireTimer = 0;
+  private gatlingSpinSpeed = 0;
+  private gatlingMuzzleTimer = 0;
+  private isFiringGatling = false;
+  private armoryReportCooldown = 0;
+  private tracerBolts: TracerBolt[] = [];
 
   // Bound event listeners
   private handleResize: () => void;
@@ -234,13 +300,52 @@ export class NabranyEngine {
     this.camera.add(this.flashlight);
     this.camera.add(this.flashlight.target);
 
+    // First-person Gatling gun viewmodel (unlocked when assembled in Armory)
+    this.playerGatlingRig = createGatlingGunModel();
+    this.playerGatlingRig.group.position.set(0.32, -0.29, -0.46);
+    this.playerGatlingRig.group.rotation.y = 0.04;
+    this.playerGatlingRig.group.scale.setScalar(0.62);
+    this.playerGatlingRig.group.visible = false;
+    this.camera.add(this.playerGatlingRig.group);
+
+    // Pooled tracer bolts for player & armed crew Gatling bursts
+    for (let t = 0; t < 18; t++) {
+      const geo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(),
+        new THREE.Vector3(0, 0, -1),
+      ]);
+      const mat = new THREE.LineBasicMaterial({
+        color: 0xfef08a,
+        transparent: true,
+        opacity: 0.9,
+      });
+      const line = new THREE.Line(geo, mat);
+      line.visible = false;
+      this.scene.add(line);
+      this.tracerBolts.push({ line, life: 0 });
+    }
+
     // 5. Procedural Textures & World
     this.eyeTex = createKeyEyeTexture(this.renderer);
     this.shadowTex = createContactShadowTexture();
     this.world = buildGameWorld(this.scene, this.renderer);
 
-    // 6. Initialize 100-Crew Instanced Manager
+    // 6. Initialize 100-Crew & 68-Key Instanced Managers
     this.instancedCrew = new InstancedCrewManager(this.scene, CREW_COUNT);
+    this.instancedKeys = new InstancedKeyAlienManager(
+      this.scene,
+      KEY_ALIEN_COUNT,
+      this.eyeTex,
+      this.shadowTex
+    );
+    this.heroGrabRig = createKeyAlienModel(this.eyeTex, this.shadowTex);
+    this.heroGrabRig.root.visible = false;
+    this.scene.add(this.heroGrabRig.root);
+    for (let l = 0; l < 2; l++) {
+      const kl = new THREE.PointLight(0xf59e0b, 0, 7.5, 2);
+      this.scene.add(kl);
+      this.nearestKeyLights.push(kl);
+    }
     this.initCrew();
 
     if (!this.isSoftwareGl) {
@@ -265,6 +370,10 @@ export class NabranyEngine {
       }
       if (e.code === 'KeyE') {
         this.triggerInteract();
+      } else if (e.code === 'KeyG') {
+        this.isFiringGatling = true;
+      } else if (e.code === 'KeyR') {
+        this.reloadGatling();
       } else if (e.code === 'KeyF' || e.code === 'Space') {
         if (this.phase === 'CAMERA_REVEAL') {
           this.finishCameraReveal();
@@ -276,6 +385,9 @@ export class NabranyEngine {
 
     this.handleKeyUp = (e: KeyboardEvent) => {
       this.keys[e.code] = false;
+      if (e.code === 'KeyG') {
+        this.isFiringGatling = false;
+      }
     };
 
     this.handleMouseMove = (e: MouseEvent) => {
@@ -300,6 +412,9 @@ export class NabranyEngine {
         return;
       }
       if (e.target === this.renderer.domElement) {
+        if (this.playerHasGatling && this.controlMode === 'COMPUTER' && e.button === 0) {
+          this.isFiringGatling = true;
+        }
         this.draggingLook = true;
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
@@ -319,6 +434,7 @@ export class NabranyEngine {
 
     this.handleMouseUp = () => {
       this.draggingLook = false;
+      this.isFiringGatling = false;
     };
 
     this.handlePointerLockChange = () => {
@@ -350,7 +466,7 @@ export class NabranyEngine {
     const wpEntries = Array.from(this.world.waypoints.values());
     for (let i = 0; i < CREW_COUNT; i++) {
       const wp = wpEntries[i % wpEntries.length];
-      // Ensure Crew #001 and #002 start in/near the Camera Room so crew can check & auto-skip cams
+      // Ensure Crew #001 and #002 start in/near the Camera Room, and #003/#004 start in the Armory
       const pos =
         i < 2
           ? new THREE.Vector3(
@@ -358,11 +474,17 @@ export class NabranyEngine {
               0,
               this.world.cameraConsolePos.z + (i === 0 ? -0.6 : 0.8)
             )
-          : new THREE.Vector3(
-              wp.pos.x + (Math.random() - 0.5) * 3.4,
-              0,
-              wp.pos.z + (Math.random() - 0.5) * 3.4
-            );
+          : i < 4
+            ? new THREE.Vector3(
+                this.world.armoryBenchPos.x + (i === 2 ? -1.1 : 1.1),
+                0,
+                this.world.armoryBenchPos.z - 1.3
+              )
+            : new THREE.Vector3(
+                wp.pos.x + (Math.random() - 0.5) * 3.4,
+                0,
+                wp.pos.z + (Math.random() - 0.5) * 3.4
+              );
       this.resolveMovementWithWalls(pos, this.world.shipWalls, 0.45);
       const nextWp = wp.neighbors[Math.floor(Math.random() * wp.neighbors.length)];
       const yaw = Math.random() * Math.PI * 2;
@@ -370,51 +492,91 @@ export class NabranyEngine {
       this.crewActors.push({
         index: i,
         name: `Crew #${String(i + 1).padStart(3, '0')}`,
+        role: CREW_ROLES[i % CREW_ROLES.length],
+        suitColor: CREW_SUIT_HEXES[i % CREW_SUIT_HEXES.length],
         status: 'ALIVE',
         pos,
         yaw,
-        targetWaypointId: i < 2 ? 'CAM_C' : nextWp,
+        targetWaypointId: i < 2 ? 'CAM_C' : i < 4 ? 'ARMORY_N' : nextWp,
         stunTimer: 0,
         phaseOffset: Math.random() * Math.PI * 2,
         speed: 1.65 + Math.random() * 0.75,
         usingCamsTimer: 0,
-        camCooldown: i < 2 ? 1.8 + i * 2.0 : Math.random() * 6,
+        camCooldown: i < 2 ? 9.5 + i * 2.5 : 7.0 + Math.random() * 6,
         infectCooldown: 0,
+        hasGatling: false,
+        armoryProgress: 0,
+        gatlingCooldown: 0,
       });
 
-      this.instancedCrew.updateInstance(i, pos, yaw, 0, 0, false, 'ALIVE');
+      this.instancedCrew.updateInstance(i, pos, yaw, 0, 0, false, 'ALIVE', false);
     }
     this.instancedCrew.commitMatrices();
   }
 
   private spawnKeyAliens() {
-    this.keyAliens.forEach((k) => this.scene.remove(k.rig.root));
     this.keyAliens = [];
+    this.heroGrabRig.root.visible = false;
 
-    // Spawn 3 Key Aliens across ship wings to hunt both crew & player
-    const spawns: Array<{ id: string; pos: THREE.Vector3; wp: string; speed: number }> = [
-      { id: 'key-1', pos: new THREE.Vector3(0, 0, 15), wp: 'HUB_S', speed: 4.45 },
-      { id: 'key-2', pos: new THREE.Vector3(16.5, 0, -17), wp: 'HUB_N', speed: 4.7 },
-      { id: 'key-3', pos: new THREE.Vector3(16.5, 0, 7), wp: 'POD_C', speed: 4.35 },
+    // Distribute all 68 Key Aliens across ship wings & corridors (outside Camera Room & Armory Workbench)
+    const anchors: Array<{ x: number; z: number; wp: string }> = [
+      { x: 0, z: 15.5, wp: 'TELE' },
+      { x: 0, z: 7, wp: 'HUB_S' },
+      { x: 0, z: -6, wp: 'HUB_C' },
+      { x: 0, z: -17, wp: 'HUB_N' },
+      { x: 9.5, z: -6, wp: 'CORR_E' },
+      { x: 16.5, z: -17, wp: 'POD_N' },
+      { x: 14.2, z: -6, wp: 'POD_C' },
+      { x: 16.5, z: 7, wp: 'POD_S' },
+      { x: -16.5, z: -17, wp: 'CAM_N' },
+      { x: -16.5, z: 7, wp: 'CAM_S' },
+      { x: -9.5, z: -6, wp: 'CORR_W' },
     ];
 
-    spawns.forEach((s) => {
-      const rig = createKeyAlienModel(this.eyeTex, this.shadowTex);
-      rig.root.position.copy(s.pos);
-      this.scene.add(rig.root);
-      this.keyAliens.push({
-        id: s.id,
-        rig,
-        pos: s.pos.clone(),
-        yaw: 0,
-        speed: s.speed,
+    _playerHead.set(this.playerPos.x, 1.55, this.playerPos.z);
+
+    for (let i = 0; i < KEY_ALIEN_COUNT; i++) {
+      const anchor = anchors[i % anchors.length];
+      const ring = Math.floor(i / anchors.length);
+      const angle = i * 2.39996;
+      const radius = 0.4 + ring * 0.48;
+      const pos = new THREE.Vector3(
+        anchor.x + Math.cos(angle) * radius,
+        0,
+        anchor.z + Math.sin(angle) * radius
+      );
+      this.resolveMovementWithWalls(pos, this.world.shipWalls, 0.55);
+
+      const actor: KeyAlienActor = {
+        id: `key-${i + 1}`,
+        index: i,
+        pos,
+        yaw: angle,
+        speed: 3.45 + (i % 7) * 0.14,
+        hp: 4,
+        maxHp: 4,
         stunTimer: 0,
         chantTimer: 0,
         stabTimer: 0,
-        targetWaypointId: s.wp,
-        repathTimer: 0,
-      });
-    });
+        phaseOffset: (i * 0.73) % (Math.PI * 2),
+        targetWaypointId: anchor.wp,
+        repathTimer: (i % 10) * 0.04,
+      };
+      this.keyAliens.push(actor);
+      this.instancedKeys.updateInstance(
+        i,
+        actor.pos,
+        actor.yaw,
+        this.elapsedTime + actor.phaseOffset,
+        0,
+        _playerHead,
+        false,
+        false,
+        null,
+        false
+      );
+    }
+    this.instancedKeys.commitMatrices();
   }
 
   public startNewGame() {
@@ -435,6 +597,8 @@ export class NabranyEngine {
     this.possessionIntervalTimer = 9.0;
     this.possessionAlertCooldown = 0;
     this.chaseDialogueCooldown = 0;
+    this.peacefulDialogueCooldown = 3.2;
+    this.peacefulDialogueIdx = 0;
     this.camReportCooldown = 0;
     this.anyCrewUsingCams = false;
     this.grabbingAlien = null;
@@ -446,7 +610,29 @@ export class NabranyEngine {
     this.stabTimer = 0;
     this.stabSoundPlayed = false;
     this.pendingDeathReason = '';
+    this.playerHasGatling = false;
+    this.gatlingAssemblyStep = 0;
+    this.gatlingAmmo = this.gatlingMaxAmmo;
+    this.gatlingReloadTimer = 0;
+    this.gatlingFireTimer = 0;
+    this.gatlingSpinSpeed = 0;
+    this.gatlingMuzzleTimer = 0;
+    this.isFiringGatling = false;
+    this.armoryReportCooldown = 0;
+    this.playerGatlingRig.group.visible = false;
+    this.playerGatlingRig.muzzleFlash.visible = false;
+    this.tracerBolts.forEach((b) => {
+      b.life = 0;
+      b.line.visible = false;
+    });
     this.transmissionAlert = null;
+    if (this.recentDeceasedTimeoutId !== null) {
+      clearTimeout(this.recentDeceasedTimeoutId);
+      this.recentDeceasedTimeoutId = null;
+    }
+    this.recentDeceased = null;
+    this.deceasedPhotoCooldown = 0;
+    this.playerDeceased = null;
     this.deathReason = '';
     this.elapsedTime = 0;
 
@@ -462,13 +648,26 @@ export class NabranyEngine {
       t.beacon.color.setHex(0xf59e0b);
     });
 
-    this.keyAliens.forEach((k) => this.scene.remove(k.rig.root));
     this.keyAliens = [];
+    for (let i = 0; i < KEY_ALIEN_COUNT; i++) {
+      this.instancedKeys.setHidden(i);
+    }
+    this.instancedKeys.commitMatrices();
+    this.heroGrabRig.root.visible = false;
+    this.nearestKeyLights.forEach((kl) => {
+      kl.intensity = 0;
+    });
     this.initCrew();
 
     this.camera.fov = 72;
     this.camera.rotation.z = 0;
     this.camera.updateProjectionMatrix();
+    this.triggerTransmission(
+      'CREW #007 // LOUNGE',
+      "Heading aboard the Nabrany 2-78! Everyone's having a great time inside!",
+      'PEACEFUL',
+      true
+    );
     this.emitHud();
   }
 
@@ -510,6 +709,19 @@ export class NabranyEngine {
     this.pitch = THREE.MathUtils.clamp(this.pitch - dy * 0.0052, -1.15, 1.15);
   }
 
+  public setFiringGatling(firing: boolean) {
+    this.isFiringGatling = firing;
+  }
+
+  public reloadGatling() {
+    if (!this.playerHasGatling || this.gatlingReloadTimer > 0) return;
+    if (this.gatlingAmmo >= this.gatlingMaxAmmo) return;
+    this.gatlingReloadTimer = 1.5;
+    this.isFiringGatling = false;
+    soundEngine.playGatlingAssemble(false);
+    this.emitHud();
+  }
+
   public triggerInteract() {
     const prompt = this.getActiveInteractPrompt();
     if (!prompt) return;
@@ -518,6 +730,30 @@ export class NabranyEngine {
       this.beginTeleportation();
     } else if (prompt.id === 'camera_console' && this.phase === 'GO_TO_CAMERA_ROOM') {
       this.beginCameraReveal();
+    } else if (prompt.id === 'armory_assemble') {
+      this.gatlingAssemblyStep += 1;
+      const done = this.gatlingAssemblyStep >= 3;
+      soundEngine.playGatlingAssemble(done);
+      if (done) {
+        this.playerHasGatling = true;
+        this.gatlingAmmo = this.gatlingMaxAmmo;
+        this.gatlingReloadTimer = 0;
+        this.playerGatlingRig.group.visible = true;
+        this.triggerTransmission(
+          'ARMORY // GATLING ONLINE',
+          this.controlMode === 'MOBILE'
+            ? 'Gatling Gun assembled! Hold Fire to blast Key Aliens!'
+            : 'Gatling Gun assembled! Left-Click or hold [G] to shred Key Aliens!',
+          'SYSTEM',
+          true
+        );
+      }
+      this.emitHud();
+    } else if (prompt.id === 'armory_refill') {
+      this.gatlingAmmo = this.gatlingMaxAmmo;
+      this.gatlingReloadTimer = 0;
+      soundEngine.playGatlingAssemble(false);
+      this.emitHud();
     } else if (prompt.id.startsWith('pod_') && this.phase === 'SETUP_ESCAPE_PODS') {
       const termId = prompt.id.replace('pod_', '');
       const term = this.world.setupTerminals.find((t) => t.id === termId);
@@ -549,16 +785,16 @@ export class NabranyEngine {
     this.screenShake = 0.25;
     soundEngine.playSonicPulse();
 
-    // Stun any Key Alien or Possessed Crew within 8.5m
+    // Stun any Key Alien or Possessed Crew within 9.5m
     this.keyAliens.forEach((k) => {
-      if (k.pos.distanceTo(this.playerPos) < 8.5) {
-        k.stunTimer = 3.6;
+      if (k.pos.distanceTo(this.playerPos) < 9.5) {
+        k.stunTimer = 5.5;
         k.chantTimer = 0;
       }
     });
     this.crewActors.forEach((c) => {
-      if (c.status === 'POSSESSED' && c.pos.distanceTo(this.playerPos) < 9.0) {
-        c.stunTimer = 4.0;
+      if (c.status === 'POSSESSED' && c.pos.distanceTo(this.playerPos) < 9.5) {
+        c.stunTimer = 5.5;
       }
     });
     this.emitHud();
@@ -575,6 +811,7 @@ export class NabranyEngine {
     this.phase = 'CAMERA_REVEAL';
     this.cameraRevealTimer = 0;
     soundEngine.playCameraReveal();
+    soundEngine.playScream('ATTACK');
     this.spawnKeyAliens();
     this.triggerTransmission('INTERCOM // CAM-04', 'Na branyo 278...', 'POSSESS', false);
     this.emitHud();
@@ -592,11 +829,12 @@ export class NabranyEngine {
       this.spawnKeyAliens();
     }
     soundEngine.playCameraReveal();
+    soundEngine.playScream('ATTACK');
     this.phase = 'SETUP_ESCAPE_PODS';
     this.camReportCooldown = 6.5;
     this.triggerTransmission(
       `CAM ROOM // ${crew.name.toUpperCase()}`,
-      'I see Key Aliens on the cams! Skipping cam check — set up the Escape Pods!',
+      'AAAH! Key Aliens on the cams! Skipping cam check — set up the Escape Pods!',
       'CAM',
       true
     );
@@ -638,7 +876,9 @@ export class NabranyEngine {
       soundEngine.playNaBranyoChant();
     }
 
-    if (kind === 'CHASE') {
+    if (kind === 'PEACEFUL') {
+      soundEngine.speakDialogue(message, 'PEACEFUL', speakPriority);
+    } else if (kind === 'CHASE') {
       soundEngine.speakDialogue(message, 'PANIC', speakPriority);
     } else if (kind === 'KILL') {
       soundEngine.speakDialogue(message, 'DYING', speakPriority);
@@ -677,6 +917,7 @@ export class NabranyEngine {
     this.grabberKind = 'KEY_ALIEN';
     this.grabTimer = this.grabDuration;
     this.escapeProgress = 0;
+    this.isFiringGatling = false;
     this.pendingDeathReason = reason;
 
     // Position the Key Alien right in front of the player so the grab & blade windup are crystal clear
@@ -697,10 +938,18 @@ export class NabranyEngine {
     this.pitch = 0.04;
     this.grabbedByPos.copy(alien.pos);
 
+    // Hide the grabbing instance and display the hero rig right in front of the player
+    this.instancedKeys.setHidden(alien.index);
+    this.instancedKeys.commitMatrices();
+    this.heroGrabRig.root.visible = true;
+    this.heroGrabRig.root.position.copy(alien.pos);
+    this.heroGrabRig.root.rotation.y = alien.yaw;
+
     if (document.pointerLockElement) {
       document.exitPointerLock();
     }
     soundEngine.playGrabAlert();
+    soundEngine.playScream('ATTACK');
     this.emitHud();
   }
 
@@ -720,6 +969,7 @@ export class NabranyEngine {
     this.grabberKind = 'POSSESSED';
     this.grabTimer = this.grabDuration;
     this.escapeProgress = 0;
+    this.isFiringGatling = false;
     this.pendingDeathReason = reason;
 
     // Position the Possessed crewmate right in front of the player
@@ -755,6 +1005,7 @@ export class NabranyEngine {
       document.exitPointerLock();
     }
     soundEngine.playGrabAlert();
+    soundEngine.playScream('ATTACK');
     soundEngine.playNaBranyoChant();
     this.emitHud();
   }
@@ -766,7 +1017,7 @@ export class NabranyEngine {
     const wasPossessed = this.grabberKind === 'POSSESSED';
 
     if (this.grabbingAlien) {
-      this.grabbingAlien.stunTimer = 4.5;
+      this.grabbingAlien.stunTimer = 5.0;
       this.grabbingAlien.chantTimer = 0;
       _toTarget.subVectors(this.grabbingAlien.pos, this.playerPos);
       _toTarget.y = 0;
@@ -775,9 +1026,25 @@ export class NabranyEngine {
       } else {
         _toTarget.normalize();
       }
-      this.grabbingAlien.pos.addScaledVector(_toTarget, 2.4);
+      this.grabbingAlien.pos.addScaledVector(_toTarget, 2.8);
       this.resolveMovementWithWalls(this.grabbingAlien.pos, this.world.shipWalls, 0.52);
     }
+
+    // Push back & briefly stun any nearby swarming Keys so breaking free gives breathing room
+    this.keyAliens.forEach((k) => {
+      const d = k.pos.distanceTo(this.playerPos);
+      if (d < 4.2) {
+        k.stunTimer = Math.max(k.stunTimer, 4.5);
+        _toTarget.subVectors(k.pos, this.playerPos);
+        _toTarget.y = 0;
+        if (_toTarget.lengthSq() > 0.001) {
+          _toTarget.normalize();
+          k.pos.addScaledVector(_toTarget, 1.8);
+          this.resolveMovementWithWalls(k.pos, this.world.shipWalls, 0.52);
+        }
+      }
+    });
+    this.heroGrabRig.root.visible = false;
 
     if (this.grabbingCrew) {
       this.grabbingCrew.stunTimer = 4.5;
@@ -821,13 +1088,64 @@ export class NabranyEngine {
     this.emitHud();
   }
 
+  private recordCrewDeath(victim: CrewActor, cause: string) {
+    if (this.deceasedPhotoCooldown > 0) return;
+    this.deceasedPhotoCooldown = 1.2;
+    if (this.recentDeceasedTimeoutId !== null) {
+      clearTimeout(this.recentDeceasedTimeoutId);
+      this.recentDeceasedTimeoutId = null;
+    }
+    this.deceasedCounter += 1;
+    this.recentDeceased = {
+      id: this.deceasedCounter,
+      index: victim.index,
+      name: victim.name,
+      role: victim.role,
+      suitColor: victim.suitColor,
+      cause,
+      room: this.world.getRoomName(victim.pos),
+    };
+    this.emitHud();
+
+    this.recentDeceasedTimeoutId = window.setTimeout(() => {
+      this.recentDeceasedTimeoutId = null;
+      if (this.disposed) return;
+      this.recentDeceased = null;
+      this.emitHud();
+    }, 1000);
+  }
+
   private triggerDeath(reason: string, attackerPos?: THREE.Vector3) {
     if (this.phase === 'DEAD' || this.phase === 'VICTORY') return;
     this.phase = 'DEAD';
     this.deathReason = reason;
     if (attackerPos) {
       this.grabbedByPos.copy(attackerPos);
+      this.camera.rotation.z = 0;
+      this.camera.position.set(this.playerPos.x, 0.72, this.playerPos.z);
+      this.camera.lookAt(this.grabbedByPos.x, 1.75, this.grabbedByPos.z);
     }
+
+    let snapshotDataUrl: string | undefined;
+    try {
+      this.renderer.render(this.scene, this.camera);
+      snapshotDataUrl = this.renderer.domElement.toDataURL('image/jpeg', 0.82);
+    } catch {
+      // Ignore WebGL readback restrictions if canvas cannot be captured
+    }
+
+    this.deceasedCounter += 1;
+    this.playerDeceased = {
+      id: this.deceasedCounter,
+      index: 999,
+      name: 'Commander',
+      role: 'Expedition Lead',
+      suitColor: '#0ea5e9',
+      cause: reason,
+      room: this.world.getRoomName(this.playerPos),
+      snapshotDataUrl,
+    };
+
     soundEngine.playGrabDeath();
     if (document.pointerLockElement) {
       document.exitPointerLock();
@@ -859,30 +1177,60 @@ export class NabranyEngine {
           progress: 0,
         };
       }
-    } else if (this.phase === 'GO_TO_CAMERA_ROOM') {
-      const dist = Math.hypot(
-        this.playerPos.x - this.world.cameraConsolePos.x,
-        this.playerPos.z - this.world.cameraConsolePos.z
+    } else if (this.phase !== 'TELEPORTING' && this.phase !== 'TITLE' && this.phase !== 'DEAD' && this.phase !== 'VICTORY') {
+      // Armory Gatling Assembly Workbench check (available in any active ship phase)
+      const distBench = Math.hypot(
+        this.playerPos.x - this.world.armoryBenchPos.x,
+        this.playerPos.z - this.world.armoryBenchPos.z
       );
-      if (dist < 3.8) {
-        return {
-          id: 'camera_console',
-          label: 'Surveillance Console',
-          actionText: 'Inspect Security Cameras',
-          progress: 0,
-        };
-      }
-    } else if (this.phase === 'SETUP_ESCAPE_PODS') {
-      for (const term of this.world.setupTerminals) {
-        if (term.completed) continue;
-        const dist = Math.hypot(this.playerPos.x - term.pos.x, this.playerPos.z - term.pos.z);
-        if (dist < 3.2) {
+      if (distBench < 3.8) {
+        if (!this.playerHasGatling) {
+          const stepLabels = [
+            'Assemble Gatling: Mount Barrels (1/3)',
+            'Assemble Gatling: Attach Drum (2/3)',
+            'Assemble Gatling: Spin Up & Equip (3/3)',
+          ];
           return {
-            id: `pod_${term.id}`,
-            label: term.label,
-            actionText: `Calibrate ${term.label}`,
+            id: 'armory_assemble',
+            label: 'Gatling Workbench',
+            actionText: stepLabels[Math.min(2, this.gatlingAssemblyStep)],
+            progress: this.gatlingAssemblyStep / 3,
+          };
+        } else if (this.gatlingAmmo < this.gatlingMaxAmmo) {
+          return {
+            id: 'armory_refill',
+            label: 'Armory Ammo Crate',
+            actionText: 'Refill Gatling Drum (100)',
+            progress: 1,
+          };
+        }
+      }
+
+      if (this.phase === 'GO_TO_CAMERA_ROOM') {
+        const dist = Math.hypot(
+          this.playerPos.x - this.world.cameraConsolePos.x,
+          this.playerPos.z - this.world.cameraConsolePos.z
+        );
+        if (dist < 3.8) {
+          return {
+            id: 'camera_console',
+            label: 'Surveillance Console',
+            actionText: 'Inspect Security Cameras',
             progress: 0,
           };
+        }
+      } else if (this.phase === 'SETUP_ESCAPE_PODS') {
+        for (const term of this.world.setupTerminals) {
+          if (term.completed) continue;
+          const dist = Math.hypot(this.playerPos.x - term.pos.x, this.playerPos.z - term.pos.z);
+          if (dist < 3.2) {
+            return {
+              id: `pod_${term.id}`,
+              label: term.label,
+              actionText: `Calibrate ${term.label}`,
+              progress: 0,
+            };
+          }
         }
       }
     }
@@ -1037,6 +1385,9 @@ export class NabranyEngine {
     if (this.camReportCooldown > 0) {
       this.camReportCooldown = Math.max(0, this.camReportCooldown - dt);
     }
+    if (this.armoryReportCooldown > 0) {
+      this.armoryReportCooldown = Math.max(0, this.armoryReportCooldown - dt);
+    }
     this.anyCrewUsingCams = false;
 
     const playerWp = this.findNearestWaypointId(this.playerPos);
@@ -1049,6 +1400,7 @@ export class NabranyEngine {
       if (crew.stunTimer > 0) crew.stunTimer = Math.max(0, crew.stunTimer - dt);
       if (crew.camCooldown > 0) crew.camCooldown = Math.max(0, crew.camCooldown - dt);
       if (crew.infectCooldown > 0) crew.infectCooldown = Math.max(0, crew.infectCooldown - dt);
+      if (crew.gatlingCooldown > 0) crew.gatlingCooldown = Math.max(0, crew.gatlingCooldown - dt);
 
       const isPossessed = crew.status === 'POSSESSED';
       const isDead = crew.status === 'DEAD';
@@ -1137,6 +1489,7 @@ export class NabranyEngine {
                 crew.infectCooldown = 2.4;
                 if (Math.random() < 0.25) {
                   victim.status = 'POSSESSED';
+                  victim.hasGatling = false;
                   victim.infectCooldown = 2.0;
                   this.instancedCrew.setStatusColor(victim.index, 'POSSESSED');
                   if (this.possessionAlertCooldown <= 0) {
@@ -1149,7 +1502,10 @@ export class NabranyEngine {
                   }
                 } else {
                   victim.status = 'DEAD';
+                  victim.hasGatling = false;
                   this.instancedCrew.setStatusColor(victim.index, 'DEAD');
+                  this.recordCrewDeath(victim, `Killed by ${crew.name} (Possessed)`);
+                  soundEngine.playScream('KILL');
                   if (this.possessionAlertCooldown <= 0) {
                     this.possessionAlertCooldown = 2.8;
                     const line = KILL_DIALOGUES[Math.floor(Math.random() * KILL_DIALOGUES.length)];
@@ -1166,10 +1522,14 @@ export class NabranyEngine {
             }
           }
         } else if (!isPossessed) {
-          // Alive crewmates flee from nearby Key Aliens & Possessed crew, use Camera Room cams, or patrol
+          // Alive crewmates: armed crew shoot Key Aliens/Possessed; unarmed assemble Gatlings in Armory, flee, use cams, or head to Escape Pod
+          let nearestAlienTarget: KeyAlienActor | null = null;
+          let nearestPossessedTarget: CrewActor | null = null;
+          let closestDangerDistSq = 64; // 8m panic radius
+          let closestShootDistSq = 169; // 13m Gatling sight range
           let fleeFrom: THREE.Vector3 | null = null;
+
           if (activeThreat) {
-            let closestDangerDistSq = 64; // 8m panic radius
             for (let k = 0; k < this.keyAliens.length; k++) {
               const al = this.keyAliens[k];
               if (al.stunTimer > 0) continue;
@@ -1178,6 +1538,14 @@ export class NabranyEngine {
                 closestDangerDistSq = dSq;
                 fleeFrom = al.pos;
               }
+              if (crew.hasGatling && dSq < closestShootDistSq) {
+                closestShootDistSq = dSq;
+                nearestAlienTarget = al;
+              }
+            }
+            if (nearestAlienTarget && !this.hasLineOfSight(crew.pos, nearestAlienTarget.pos)) {
+              nearestAlienTarget = null;
+              closestShootDistSq = 169;
             }
             for (let p = 0; p < this.crewActors.length; p++) {
               const posCrew = this.crewActors[p];
@@ -1187,10 +1555,62 @@ export class NabranyEngine {
                 closestDangerDistSq = dSq;
                 fleeFrom = posCrew.pos;
               }
+              if (crew.hasGatling && !nearestAlienTarget && dSq < closestShootDistSq) {
+                closestShootDistSq = dSq;
+                nearestPossessedTarget = posCrew;
+              }
+            }
+            if (nearestPossessedTarget && !this.hasLineOfSight(crew.pos, nearestPossessedTarget.pos)) {
+              nearestPossessedTarget = null;
             }
           }
 
-          if (fleeFrom) {
+          if (crew.hasGatling && (nearestAlienTarget || nearestPossessedTarget)) {
+            // Armed crewmate stands ground (or backs up slowly if too close) & fires Gatling bursts!
+            const targetPos = nearestAlienTarget ? nearestAlienTarget.pos : nearestPossessedTarget!.pos;
+            _toTarget.subVectors(targetPos, crew.pos);
+            _toTarget.y = 0;
+            const dSq = _toTarget.lengthSq();
+            if (dSq > 0.001) {
+              _toTarget.normalize();
+              crew.yaw = Math.atan2(_toTarget.x, _toTarget.z);
+              if (dSq < 12.25) {
+                moving = true;
+                crew.pos.addScaledVector(_toTarget, -2.2 * dt);
+              }
+            }
+
+            if (crew.gatlingCooldown <= 0) {
+              crew.gatlingCooldown = 0.16;
+              _tracerStart.set(
+                crew.pos.x + Math.sin(crew.yaw) * 0.75,
+                1.0,
+                crew.pos.z + Math.cos(crew.yaw) * 0.75
+              );
+              _tracerEnd.set(
+                targetPos.x + (Math.random() - 0.5) * 0.22,
+                1.2 + (Math.random() - 0.5) * 0.2,
+                targetPos.z + (Math.random() - 0.5) * 0.22
+              );
+              this.spawnTracer(_tracerStart, _tracerEnd);
+              soundEngine.playGatlingShot(true);
+
+              if (nearestAlienTarget) {
+                nearestAlienTarget.hp -= 1;
+                nearestAlienTarget.pos.addScaledVector(_toTarget, 0.38);
+                this.resolveMovementWithWalls(nearestAlienTarget.pos, this.world.shipWalls, 0.52);
+                if (nearestAlienTarget.hp <= 0) {
+                  nearestAlienTarget.stunTimer = 10.0;
+                  nearestAlienTarget.hp = nearestAlienTarget.maxHp;
+                }
+              } else if (nearestPossessedTarget) {
+                nearestPossessedTarget.pos.addScaledVector(_toTarget, 0.3);
+                if (Math.random() < 0.45) {
+                  nearestPossessedTarget.stunTimer = 4.5;
+                }
+              }
+            }
+          } else if (fleeFrom) {
             crew.usingCamsTimer = 0;
             moving = true;
             _toTarget.subVectors(crew.pos, fleeFrom);
@@ -1204,6 +1624,7 @@ export class NabranyEngine {
             if (this.chaseDialogueCooldown <= 0) {
               this.chaseDialogueCooldown = 5.5;
               const line = CHASE_DIALOGUES[Math.floor(Math.random() * CHASE_DIALOGUES.length)];
+              soundEngine.playScream('PANIC');
               this.triggerTransmission(
                 `${crew.name.toUpperCase()} // CHASED`,
                 line,
@@ -1234,6 +1655,10 @@ export class NabranyEngine {
             const distToCamSq =
               (crew.pos.x - this.world.cameraConsolePos.x) ** 2 +
               (crew.pos.z - this.world.cameraConsolePos.z) ** 2;
+            const distToBenchSq =
+              (crew.pos.x - this.world.armoryBenchPos.x) ** 2 +
+              (crew.pos.z - this.world.armoryBenchPos.z) ** 2;
+
             if (distToCamSq < 12.25 && crew.camCooldown <= 0) {
               crew.usingCamsTimer = 2.8;
               crew.camCooldown = 14.0;
@@ -1241,6 +1666,47 @@ export class NabranyEngine {
               this.anyCrewUsingCams = true;
               if (this.phase === 'GO_TO_CAMERA_ROOM' || this.phase === 'CAMERA_REVEAL') {
                 this.skipCamsByCrew(crew);
+              }
+            } else if (!crew.hasGatling && distToBenchSq < 10.5 && (activeThreat || crew.index < 4)) {
+              // Assemble a Gatling Gun at the Armory Workbench!
+              moving = false;
+              crew.yaw = Math.atan2(
+                this.world.armoryBenchPos.x - crew.pos.x,
+                this.world.armoryBenchPos.z + 0.8 - crew.pos.z
+              );
+              crew.armoryProgress += dt * 1.55;
+              if (crew.armoryProgress >= 2.2) {
+                crew.hasGatling = true;
+                if (this.armoryReportCooldown <= 0 && activeThreat) {
+                  this.armoryReportCooldown = 6.5;
+                  this.triggerTransmission(
+                    `ARMORY // ${crew.name.toUpperCase()}`,
+                    'Assembled a Gatling gun in the Armory! Covering the corridors!',
+                    'SYSTEM'
+                  );
+                }
+              }
+            } else if (!crew.hasGatling && activeThreat && crew.index % 2 === 1 && this.phase === 'SETUP_ESCAPE_PODS') {
+              // Route a squad of crewmates to the Armory to assemble Gatling guns!
+              const spotX = this.world.armoryBenchPos.x + ((crew.index % 5) - 2) * 0.7;
+              const spotZ = this.world.armoryBenchPos.z - 1.3;
+              const cWp = this.findNearestWaypointId(crew.pos);
+              let navX = spotX;
+              let navZ = spotZ;
+              if (cWp !== 'ARMORY_N' && cWp !== 'ARMORY_W') {
+                const nextId = this.findNextWaypointBFS(cWp, 'ARMORY_N');
+                const nextWp = this.world.waypoints.get(nextId);
+                if (nextWp) {
+                  navX = nextWp.pos.x;
+                  navZ = nextWp.pos.z;
+                }
+              }
+              _toTarget.set(navX - crew.pos.x, 0, navZ - crew.pos.z);
+              if (_toTarget.lengthSq() > 0.04) {
+                moving = true;
+                _toTarget.normalize();
+                crew.pos.addScaledVector(_toTarget, crew.speed * 1.35 * dt);
+                crew.yaw = Math.atan2(_toTarget.x, _toTarget.z);
               }
             } else if (
               this.phase === 'LAUNCH_COUNTDOWN' ||
@@ -1309,13 +1775,19 @@ export class NabranyEngine {
         this.elapsedTime,
         crew.phaseOffset,
         moving,
-        crew.status
+        crew.status,
+        crew.hasGatling
       );
     }
     this.instancedCrew.commitMatrices();
 
-    // 2. Update Key Aliens (chase BOTH the Player AND the Crew!)
+    // 2. Update 68 Instanced Key Aliens (chase BOTH the Player AND the Crew!)
     _playerHead.set(this.playerPos.x, 1.55, this.playerPos.z);
+
+    let closest1: KeyAlienActor | null = null;
+    let closest2: KeyAlienActor | null = null;
+    let closestDistSq1 = Infinity;
+    let closestDistSq2 = Infinity;
 
     for (let kIdx = 0; kIdx < this.keyAliens.length; kIdx++) {
       const alien = this.keyAliens[kIdx];
@@ -1329,13 +1801,21 @@ export class NabranyEngine {
         alien.stabTimer = Math.max(0, alien.stabTimer - dt);
       }
 
+      const distPlayerSq =
+        (alien.pos.x - this.playerPos.x) ** 2 + (alien.pos.z - this.playerPos.z) ** 2;
+      if (distPlayerSq < closestDistSq1) {
+        closestDistSq2 = closestDistSq1;
+        closest2 = closest1;
+        closestDistSq1 = distPlayerSq;
+        closest1 = alien;
+      } else if (distPlayerSq < closestDistSq2) {
+        closestDistSq2 = distPlayerSq;
+        closest2 = alien;
+      }
+
       let currentSpeed = 0;
       if (alien.stunTimer <= 0 && activeThreat && alien.stabTimer <= 0) {
-        // Choose target: either Player or nearest Alive Crewmate
-        const distPlayer = Math.hypot(
-          alien.pos.x - this.playerPos.x,
-          alien.pos.z - this.playerPos.z
-        );
+        const distPlayer = Math.sqrt(distPlayerSq);
 
         let nearestAlive: CrewActor | null = null;
         let minCrewDistSq = Infinity;
@@ -1350,25 +1830,28 @@ export class NabranyEngine {
         }
         const distCrew = Math.sqrt(minCrewDistSq);
 
-        // Key #0 prioritizes player within 22m; others chase whichever is closer (player or crew)
+        // Every 4th Key prioritizes nearby player; others chase whichever is closer (player or crew)
         const chasePlayer =
           !nearestAlive ||
-          distPlayer < 10.5 ||
-          (kIdx === 0 && distPlayer < 22 && distPlayer <= distCrew + 5.5) ||
-          distPlayer <= distCrew + 1.5;
+          distPlayer < 9.5 ||
+          (kIdx % 4 === 0 && distPlayer < 20 && distPlayer <= distCrew + 5.0) ||
+          distPlayer <= distCrew + 1.2;
 
         const targetPos = chasePlayer ? this.playerPos : nearestAlive!.pos;
-        const directSight = this.hasLineOfSight(alien.pos, targetPos);
+        alien.repathTimer -= dt;
         let navTarget = targetPos;
-
-        if (!directSight) {
-          alien.repathTimer -= dt;
-          if (alien.repathTimer <= 0) {
-            alien.repathTimer = 0.4;
+        if (alien.repathTimer <= 0) {
+          alien.repathTimer = 0.28 + (kIdx % 5) * 0.04;
+          const directSight = this.hasLineOfSight(alien.pos, targetPos);
+          if (directSight) {
+            alien.targetWaypointId = '';
+          } else {
             const myWp = this.findNearestWaypointId(alien.pos);
             const goalWp = chasePlayer ? playerWp : this.findNearestWaypointId(targetPos);
             alien.targetWaypointId = this.findNextWaypointBFS(myWp, goalWp);
           }
+        }
+        if (alien.targetWaypointId) {
           navTarget = this.world.waypoints.get(alien.targetWaypointId)?.pos ?? targetPos;
         }
 
@@ -1389,7 +1872,7 @@ export class NabranyEngine {
           alien.pos.x - this.playerPos.x,
           alien.pos.z - this.playerPos.z
         );
-        if (newDistPlayer < 1.25 && this.grabImmunityTimer <= 0) {
+        if (newDistPlayer < 1.2 && this.grabImmunityTimer <= 0) {
           this.beginGrab(
             alien,
             `Grabbed and stabbed to death by a Key Alien in the ${this.world.getRoomName(this.playerPos)}.`
@@ -1397,18 +1880,20 @@ export class NabranyEngine {
           break;
         }
 
-        // Catch check on Alive Crewmates -> Mostly kill (78%), occasionally possess (22%)!
+        // Catch check on Alive Crewmates -> Mostly kill (90%), occasionally possess (10%)!
         for (let c = 0; c < this.crewActors.length; c++) {
           const member = this.crewActors[c];
           if (member.status !== 'ALIVE') continue;
           const dSq = (member.pos.x - alien.pos.x) ** 2 + (member.pos.z - alien.pos.z) ** 2;
           if (dSq < 1.56) {
             member.usingCamsTimer = 0;
-            if (Math.random() < 0.22) {
+            if (Math.random() < 0.1) {
               member.status = 'POSSESSED';
-              member.infectCooldown = 2.0;
+              member.hasGatling = false;
+              member.infectCooldown = 2.4;
               this.instancedCrew.setStatusColor(member.index, 'POSSESSED');
               alien.chantTimer = 1.8;
+              alien.stabTimer = 1.65;
               if (this.possessionAlertCooldown <= 0) {
                 this.possessionAlertCooldown = 2.8;
                 this.triggerTransmission(
@@ -1419,8 +1904,11 @@ export class NabranyEngine {
               }
             } else {
               member.status = 'DEAD';
+              member.hasGatling = false;
               this.instancedCrew.setStatusColor(member.index, 'DEAD');
-              alien.stabTimer = 0.75;
+              this.recordCrewDeath(member, 'Killed by Key Alien');
+              soundEngine.playScream('KILL');
+              alien.stabTimer = 1.65;
               if (this.possessionAlertCooldown <= 0) {
                 this.possessionAlertCooldown = 2.8;
                 const line = KILL_DIALOGUES[Math.floor(Math.random() * KILL_DIALOGUES.length)];
@@ -1437,22 +1925,201 @@ export class NabranyEngine {
         }
       }
 
-      alien.rig.root.position.copy(alien.pos);
-      alien.rig.root.rotation.y = alien.yaw;
-      alien.rig.updateAnimation(
-        this.elapsedTime,
+      this.instancedKeys.updateInstance(
+        alien.index,
+        alien.pos,
+        alien.yaw,
+        this.elapsedTime + alien.phaseOffset,
         currentSpeed,
         _playerHead,
         alien.stunTimer > 0,
         alien.chantTimer > 0,
-        alien.stabTimer > 0
-          ? { mode: 'STABBING', progress: 1 - alien.stabTimer / 0.75 }
-          : undefined
+        alien.stabTimer > 0 ? 1 - alien.stabTimer / 1.65 : null,
+        false
       );
+    }
+    this.instancedKeys.commitMatrices();
+
+    // Update 2 shared dynamic PointLights on the closest 2 Key Aliens
+    const nearPair = [closest1, closest2];
+    for (let l = 0; l < this.nearestKeyLights.length; l++) {
+      const targetKey = nearPair[l];
+      const kl = this.nearestKeyLights[l];
+      if (targetKey) {
+        kl.position.set(targetKey.pos.x, 2.15, targetKey.pos.z);
+        kl.color.setHex(
+          targetKey.chantTimer > 0
+            ? 0xef4444
+            : targetKey.stunTimer > 0
+              ? 0x38bdf8
+              : 0xf59e0b
+        );
+        kl.intensity = targetKey.chantTimer > 0 ? 3.2 : targetKey.stunTimer > 0 ? 1.1 : 1.9;
+      } else {
+        kl.intensity = 0;
+      }
     }
   }
 
+  private spawnTracer(start: THREE.Vector3, end: THREE.Vector3) {
+    const slot = this.tracerBolts.find((b) => b.life <= 0) ?? this.tracerBolts[0];
+    const attr = slot.line.geometry.getAttribute('position') as THREE.BufferAttribute;
+    attr.setXYZ(0, start.x, start.y, start.z);
+    attr.setXYZ(1, end.x, end.y, end.z);
+    attr.needsUpdate = true;
+    slot.line.visible = true;
+    slot.life = 0.065;
+  }
+
+  private updatePlayerGatling(dt: number) {
+    // Decay active tracer lines
+    for (let i = 0; i < this.tracerBolts.length; i++) {
+      const b = this.tracerBolts[i];
+      if (b.life > 0) {
+        b.life -= dt;
+        if (b.life <= 0) {
+          b.line.visible = false;
+        }
+      }
+    }
+
+    if (!this.playerHasGatling) return;
+
+    const canOperate =
+      this.phase !== 'TITLE' &&
+      this.phase !== 'DEAD' &&
+      this.phase !== 'VICTORY' &&
+      this.phase !== 'GRABBED' &&
+      this.phase !== 'STABBING' &&
+      this.phase !== 'TELEPORTING' &&
+      this.phase !== 'CAMERA_REVEAL';
+
+    this.playerGatlingRig.group.visible = canOperate;
+    if (!canOperate) {
+      this.isFiringGatling = false;
+      this.playerGatlingRig.muzzleFlash.visible = false;
+      return;
+    }
+
+    if (this.gatlingReloadTimer > 0) {
+      this.gatlingReloadTimer = Math.max(0, this.gatlingReloadTimer - dt);
+      if (this.gatlingReloadTimer === 0) {
+        this.gatlingAmmo = this.gatlingMaxAmmo;
+      }
+    }
+
+    if (this.gatlingFireTimer > 0) {
+      this.gatlingFireTimer = Math.max(0, this.gatlingFireTimer - dt);
+    }
+
+    if (this.gatlingMuzzleTimer > 0) {
+      this.gatlingMuzzleTimer = Math.max(0, this.gatlingMuzzleTimer - dt);
+      this.playerGatlingRig.muzzleFlash.visible = this.gatlingMuzzleTimer > 0;
+    } else {
+      this.playerGatlingRig.muzzleFlash.visible = false;
+    }
+
+    const firingNow = this.isFiringGatling && this.gatlingReloadTimer <= 0 && this.gatlingAmmo > 0;
+    if (firingNow) {
+      this.gatlingSpinSpeed = THREE.MathUtils.lerp(this.gatlingSpinSpeed, 32, dt * 12);
+      if (this.gatlingFireTimer <= 0) {
+        this.gatlingFireTimer = 0.07;
+        this.gatlingAmmo -= 1;
+        this.gatlingMuzzleTimer = 0.045;
+        this.playerGatlingRig.muzzleFlash.rotation.z = Math.random() * Math.PI * 2;
+        this.screenShake = Math.max(this.screenShake, 0.04);
+        soundEngine.playGatlingShot(false);
+
+        // Compute world aim ray from camera
+        this.camera.getWorldDirection(_rayDir);
+        _rayDir.x += (Math.random() - 0.5) * 0.025;
+        _rayDir.y += (Math.random() - 0.5) * 0.025;
+        _rayDir.z += (Math.random() - 0.5) * 0.025;
+        _rayDir.normalize();
+
+        let hitDist = 28;
+        let hitAlien: KeyAlienActor | null = null;
+        let hitPossessed: CrewActor | null = null;
+
+        for (let k = 0; k < this.keyAliens.length; k++) {
+          const al = this.keyAliens[k];
+          if (al.stunTimer > 0) continue;
+          _toTarget.set(
+            al.pos.x - this.camera.position.x,
+            1.25 - this.camera.position.y,
+            al.pos.z - this.camera.position.z
+          );
+          const proj = _toTarget.dot(_rayDir);
+          if (proj <= 0.5 || proj >= hitDist) continue;
+          const perpSq = _toTarget.lengthSq() - proj * proj;
+          if (perpSq < 0.88 && this.hasLineOfSight(this.playerPos, al.pos)) {
+            hitDist = proj;
+            hitAlien = al;
+            hitPossessed = null;
+          }
+        }
+
+        for (let c = 0; c < this.crewActors.length; c++) {
+          const cr = this.crewActors[c];
+          if (cr.status !== 'POSSESSED' || cr.stunTimer > 0) continue;
+          _toTarget.set(
+            cr.pos.x - this.camera.position.x,
+            1.15 - this.camera.position.y,
+            cr.pos.z - this.camera.position.z
+          );
+          const proj = _toTarget.dot(_rayDir);
+          if (proj <= 0.5 || proj >= hitDist) continue;
+          const perpSq = _toTarget.lengthSq() - proj * proj;
+          if (perpSq < 0.5 && this.hasLineOfSight(this.playerPos, cr.pos)) {
+            hitDist = proj;
+            hitPossessed = cr;
+            hitAlien = null;
+          }
+        }
+
+        // Spawn golden tracer from viewmodel muzzle to hit point
+        this.playerGatlingRig.muzzleFlash.getWorldPosition(_muzzleWorld);
+        _tracerEnd.copy(this.camera.position).addScaledVector(_rayDir, hitDist);
+        this.spawnTracer(_muzzleWorld, _tracerEnd);
+
+        if (hitAlien) {
+          hitAlien.hp -= 1;
+          hitAlien.pos.x += _rayDir.x * 0.62;
+          hitAlien.pos.z += _rayDir.z * 0.62;
+          this.resolveMovementWithWalls(hitAlien.pos, this.world.shipWalls, 0.52);
+          if (hitAlien.hp <= 0) {
+            hitAlien.stunTimer = 14.0;
+            hitAlien.hp = hitAlien.maxHp;
+            this.screenShake = Math.max(this.screenShake, 0.2);
+          }
+        } else if (hitPossessed) {
+          hitPossessed.pos.x += _rayDir.x * 0.42;
+          hitPossessed.pos.z += _rayDir.z * 0.42;
+          hitPossessed.stunTimer = 5.0;
+        }
+
+        if (this.gatlingAmmo <= 0) {
+          this.gatlingReloadTimer = 1.5;
+        }
+      }
+    } else {
+      this.gatlingSpinSpeed = THREE.MathUtils.lerp(this.gatlingSpinSpeed, 0, dt * 6);
+    }
+
+    this.playerGatlingRig.barrelCluster.rotation.z += this.gatlingSpinSpeed * dt;
+    const kickZ = this.gatlingMuzzleTimer > 0 ? 0.035 : 0;
+    const reloadDip = this.gatlingReloadTimer > 0 ? -0.14 : 0;
+    this.playerGatlingRig.group.position.set(
+      0.32,
+      -0.29 + reloadDip + Math.sin(this.elapsedTime * 3.5) * 0.005,
+      -0.46 + kickZ
+    );
+  }
+
   private updateWorldEffects(dt: number) {
+    // Slowly rotate the featured Armory Workbench Gatling gun
+    this.world.armoryDisplayGun.barrelCluster.rotation.z += dt * (this.playerHasGatling ? 0.8 : 2.2);
+    this.world.armoryBenchLight.intensity = this.playerHasGatling ? 2.0 : 3.2 + Math.sin(this.elapsedTime * 4) * 0.5;
     // Rotate teleporter rings
     this.world.dockTeleporterRings.forEach((r, i) => {
       r.rotation.z = this.elapsedTime * (1.2 + i * 0.4);
@@ -1520,6 +2187,30 @@ export class NabranyEngine {
           this.transmissionAlert = null;
         }
       }
+      if (this.deceasedPhotoCooldown > 0) {
+        this.deceasedPhotoCooldown = Math.max(0, this.deceasedPhotoCooldown - dt);
+      }
+
+      // Peaceful pre-attack crew dialogues while everyone is still having a good time
+      if (
+        (this.phase === 'DOCK_BOARDING' ||
+          this.phase === 'TRANSIT_TO_PLANET' ||
+          this.phase === 'GO_TO_CAMERA_ROOM') &&
+        this.keyAliens.length === 0
+      ) {
+        this.peacefulDialogueCooldown -= dt;
+        if (this.peacefulDialogueCooldown <= 0) {
+          this.peacefulDialogueCooldown = 3.6;
+          const line = PEACEFUL_DIALOGUES[this.peacefulDialogueIdx % PEACEFUL_DIALOGUES.length];
+          this.peacefulDialogueIdx += 1;
+          const speakerCrew = this.crewActors[(this.peacefulDialogueIdx * 7) % this.crewActors.length];
+          this.triggerTransmission(
+            `${(speakerCrew?.name ?? 'CREW #012').toUpperCase()} // ${this.world.getRoomName(speakerCrew?.pos ?? this.playerPos).toUpperCase()}`,
+            line,
+            'PEACEFUL'
+          );
+        }
+      }
 
       // Phase-specific orchestration
       if (this.phase === 'TITLE') {
@@ -1544,7 +2235,14 @@ export class NabranyEngine {
           this.camera.updateProjectionMatrix();
           this.phase = 'TRANSIT_TO_PLANET';
           this.transitTimer = 0;
+          this.peacefulDialogueCooldown = 3.0;
           soundEngine.playWarpTransit();
+          this.triggerTransmission(
+            'CREW #014 // BRIDGE',
+            "Welcome aboard! Smooth flight so far—everyone's relaxing and enjoying the view!",
+            'PEACEFUL',
+            true
+          );
           this.emitHud();
         }
       } else if (this.phase === 'TRANSIT_TO_PLANET') {
@@ -1564,7 +2262,13 @@ export class NabranyEngine {
           streakMat.opacity = 0;
           this.screenShake = 0.3;
           this.phase = 'GO_TO_CAMERA_ROOM';
-          this.triggerTransmission('BRIDGE SENSORS', 'Arrived at Nabrany 2-78 Planet. Proceed to Camera Room immediately!');
+          this.triggerTransmission(
+            'CREW #021 // MAIN HUB',
+            'Arrived at Nabrany 2-78 Planet! What a peaceful orbit—heading over to check the Camera Room.',
+            'PEACEFUL',
+            true
+          );
+          this.peacefulDialogueCooldown = 3.8;
           this.emitHud();
         }
       } else if (this.phase === 'CAMERA_REVEAL') {
@@ -1582,9 +2286,10 @@ export class NabranyEngine {
 
         if (this.grabbingAlien) {
           _playerHead.set(this.playerPos.x, 1.56, this.playerPos.z);
-          this.grabbingAlien.rig.root.position.copy(this.grabbingAlien.pos);
-          this.grabbingAlien.rig.root.rotation.y = this.grabbingAlien.yaw;
-          this.grabbingAlien.rig.updateAnimation(
+          this.heroGrabRig.root.visible = true;
+          this.heroGrabRig.root.position.copy(this.grabbingAlien.pos);
+          this.heroGrabRig.root.rotation.y = this.grabbingAlien.yaw;
+          this.heroGrabRig.updateAnimation(
             this.elapsedTime,
             0,
             _playerHead,
@@ -1637,9 +2342,10 @@ export class NabranyEngine {
 
         _playerHead.set(this.playerPos.x, camY, this.playerPos.z);
         if (this.grabbingAlien) {
-          this.grabbingAlien.rig.root.position.copy(this.grabbingAlien.pos);
-          this.grabbingAlien.rig.root.rotation.y = this.grabbingAlien.yaw;
-          this.grabbingAlien.rig.updateAnimation(
+          this.heroGrabRig.root.visible = true;
+          this.heroGrabRig.root.position.copy(this.grabbingAlien.pos);
+          this.heroGrabRig.root.rotation.y = this.grabbingAlien.yaw;
+          this.heroGrabRig.updateAnimation(
             this.elapsedTime,
             0,
             _playerHead,
@@ -1724,6 +2430,7 @@ export class NabranyEngine {
         // Active FPS gameplay (DOCK_BOARDING, GO_TO_CAMERA_ROOM, SETUP_ESCAPE_PODS, LAUNCH_COUNTDOWN)
         this.updatePlayer(dt);
         this.updateCrewAndAliens(dt);
+        this.updatePlayerGatling(dt);
 
         if (this.phase === 'LAUNCH_COUNTDOWN') {
           this.countdownSeconds = Math.max(0, this.countdownSeconds - dt);
@@ -1886,17 +2593,21 @@ export class NabranyEngine {
   private emitHud() {
     const obj = this.getObjectiveCopy();
     let dangerProximity = 0;
-    this.keyAliens.forEach((k) => {
-      if (k.stunTimer > 0) return;
-      const d = k.pos.distanceTo(this.playerPos);
+    let keyAlienActiveCount = 0;
+    for (let k = 0; k < this.keyAliens.length; k++) {
+      const ka = this.keyAliens[k];
+      if (ka.stunTimer > 0) continue;
+      keyAlienActiveCount++;
+      const d = ka.pos.distanceTo(this.playerPos);
       if (d < 14) {
         dangerProximity = Math.max(dangerProximity, 1 - d / 14);
       }
-    });
+    }
     let crewAliveCount = 0;
     let crewPossessedCount = 0;
     let crewDeadCount = 0;
     let crewEvacuatedCount = 0;
+    let crewArmedCount = 0;
     for (let i = 0; i < this.crewActors.length; i++) {
       const c = this.crewActors[i];
       if (c.status === 'POSSESSED') {
@@ -1911,6 +2622,9 @@ export class NabranyEngine {
         crewDeadCount++;
       } else {
         crewAliveCount++;
+        if (c.hasGatling) {
+          crewArmedCount++;
+        }
         const dPod = Math.hypot(
           c.pos.x - this.world.escapePodPos.x,
           c.pos.z - this.world.escapePodPos.z
@@ -1959,7 +2673,17 @@ export class NabranyEngine {
       crewPossessedCount,
       crewDeadCount,
       crewEvacuatedCount,
+      crewArmedCount,
+      keyAlienCount: this.keyAliens.length,
+      keyAlienActiveCount,
+      playerHasGatling: this.playerHasGatling,
+      gatlingAssemblyStep: this.gatlingAssemblyStep,
+      gatlingAmmo: this.gatlingAmmo,
+      gatlingMaxAmmo: this.gatlingMaxAmmo,
+      gatlingReloading: this.gatlingReloadTimer > 0,
       transmissionAlert: this.transmissionAlert,
+      recentDeceased: this.recentDeceased,
+      playerDeceased: this.playerDeceased,
       dangerProximity,
       deathReason: this.deathReason,
       muted: soundEngine.isMuted(),
@@ -1972,6 +2696,10 @@ export class NabranyEngine {
     soundEngine.stopAllSpeech();
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
+    if (this.recentDeceasedTimeoutId !== null) {
+      clearTimeout(this.recentDeceasedTimeoutId);
+      this.recentDeceasedTimeoutId = null;
+    }
 
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('keydown', this.handleKeyDown);
@@ -1983,14 +2711,15 @@ export class NabranyEngine {
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
 
     this.instancedCrew.dispose();
+    this.instancedKeys.dispose();
     this.scene.traverse((obj) => {
-      if ((obj as THREE.Mesh).isMesh) {
-        const mesh = obj as THREE.Mesh;
-        mesh.geometry?.dispose();
-        if (Array.isArray(mesh.material)) {
-          mesh.material.forEach((m) => m.dispose());
+      if ((obj as THREE.Mesh).isMesh || (obj as THREE.Line).isLine) {
+        const renderable = obj as THREE.Mesh | THREE.Line;
+        renderable.geometry?.dispose();
+        if (Array.isArray(renderable.material)) {
+          renderable.material.forEach((m) => m.dispose());
         } else {
-          mesh.material?.dispose();
+          renderable.material?.dispose();
         }
       }
     });

@@ -29,7 +29,17 @@ const INITIAL_HUD: HudSnapshot = {
   crewPossessedCount: 0,
   crewDeadCount: 0,
   crewEvacuatedCount: 0,
+  crewArmedCount: 0,
+  keyAlienCount: 0,
+  keyAlienActiveCount: 0,
+  playerHasGatling: false,
+  gatlingAssemblyStep: 0,
+  gatlingAmmo: 200,
+  gatlingMaxAmmo: 200,
+  gatlingReloading: false,
   transmissionAlert: null,
+  recentDeceased: null,
+  playerDeceased: null,
   dangerProximity: 0,
   deathReason: '',
   muted: false,
@@ -100,6 +110,14 @@ export default function App() {
     engineRef.current?.attemptEscapeGrab();
   }, []);
 
+  const handleFireGatling = useCallback((firing: boolean) => {
+    engineRef.current?.setFiringGatling(firing);
+  }, []);
+
+  const handleReloadGatling = useCallback(() => {
+    engineRef.current?.reloadGatling();
+  }, []);
+
   return (
     <div
       className="relative h-screen w-screen overflow-hidden bg-[#06080d]"
@@ -131,6 +149,8 @@ export default function App() {
         onMobileSprint={handleMobileSprint}
         onMobileLook={handleMobileLook}
         onAttemptEscape={handleAttemptEscape}
+        onFireGatling={handleFireGatling}
+        onReloadGatling={handleReloadGatling}
       />
 
       <TitleAndEndScreens

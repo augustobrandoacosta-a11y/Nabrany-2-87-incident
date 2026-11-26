@@ -51,7 +51,7 @@ class SoundEngine {
 
   public speakDialogue(
     text: string,
-    tone: 'PANIC' | 'DYING' | 'CREW' | 'POSSESSED' = 'CREW',
+    tone: 'PEACEFUL' | 'PANIC' | 'DYING' | 'CREW' | 'POSSESSED' = 'CREW',
     priority = false
   ) {
     if (this.muted || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
@@ -71,7 +71,10 @@ class SoundEngine {
 
       const utter = new SpeechSynthesisUtterance(text);
       utter.volume = 0.88;
-      if (tone === 'PANIC') {
+      if (tone === 'PEACEFUL') {
+        utter.rate = 1.02;
+        utter.pitch = 1.06 + Math.random() * 0.1;
+      } else if (tone === 'PANIC') {
         utter.rate = 1.18;
         utter.pitch = 1.15 + Math.random() * 0.14;
       } else if (tone === 'DYING') {
@@ -343,6 +346,107 @@ class SoundEngine {
     });
   }
 
+  private lastScreamAt = 0;
+
+  public playScream(variant: 'ATTACK' | 'KILL' | 'PANIC' = 'ATTACK') {
+    const nowMs = performance.now();
+    const minGap = variant === 'ATTACK' ? 250 : 1400;
+    if (nowMs - this.lastScreamAt < minGap) return;
+    this.lastScreamAt = nowMs;
+
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+
+    const dur = variant === 'KILL' ? 0.95 : variant === 'ATTACK' ? 0.85 : 0.62;
+    const pitchScale = 0.88 + Math.random() * 0.34;
+    const startFreq = (variant === 'PANIC' ? 540 : 620) * pitchScale;
+    const peakFreq = (variant === 'KILL' ? 1160 : 1040) * pitchScale;
+    const endFreq = (variant === 'KILL' ? 390 : 680) * pitchScale;
+
+    // Glottal vocal source with frantic vibrato
+    const voice = ctx.createOscillator();
+    const voiceSub = ctx.createOscillator();
+    voice.type = 'sawtooth';
+    voiceSub.type = 'sawtooth';
+
+    voice.frequency.setValueAtTime(startFreq, now);
+    voice.frequency.exponentialRampToValueAtTime(peakFreq, now + 0.09);
+    voice.frequency.exponentialRampToValueAtTime(endFreq, now + dur);
+
+    voiceSub.frequency.setValueAtTime(startFreq * 0.505, now);
+    voiceSub.frequency.exponentialRampToValueAtTime(peakFreq * 0.505, now + 0.09);
+    voiceSub.frequency.exponentialRampToValueAtTime(endFreq * 0.505, now + dur);
+
+    // Rapid jitter/vibrato on pitch for raw terror
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.type = 'sine';
+    lfo.frequency.value = 34;
+    lfoGain.gain.value = 38;
+    lfo.connect(lfoGain);
+    lfoGain.connect(voice.frequency);
+
+    // Open-mouth "AAAH" formant filters (F1 ~ 880Hz, F2 ~ 1850Hz)
+    const f1 = ctx.createBiquadFilter();
+    f1.type = 'bandpass';
+    f1.frequency.setValueAtTime(880, now);
+    f1.frequency.linearRampToValueAtTime(1020, now + 0.14);
+    f1.Q.value = 3.2;
+
+    const f2 = ctx.createBiquadFilter();
+    f2.type = 'bandpass';
+    f2.frequency.setValueAtTime(1850, now);
+    f2.frequency.linearRampToValueAtTime(2200, now + 0.14);
+    f2.Q.value = 4.2;
+
+    // Breath/raspy shriek noise burst
+    const noiseLen = Math.floor(ctx.sampleRate * dur);
+    const noiseBuf = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
+    const data = noiseBuf.getChannelData(0);
+    for (let i = 0; i < noiseLen; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = noiseBuf;
+    const noiseFilter = ctx.createBiquadFilter();
+    noiseFilter.type = 'bandpass';
+    noiseFilter.frequency.value = 2300;
+    noiseFilter.Q.value = 1.8;
+
+    const voiceGain = ctx.createGain();
+    voiceGain.gain.setValueAtTime(0.001, now);
+    voiceGain.gain.linearRampToValueAtTime(variant === 'KILL' ? 0.34 : 0.28, now + 0.035);
+    voiceGain.gain.setValueAtTime(variant === 'KILL' ? 0.28 : 0.22, now + dur * 0.45);
+    voiceGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    const noiseGain = ctx.createGain();
+    noiseGain.gain.setValueAtTime(0.001, now);
+    noiseGain.gain.linearRampToValueAtTime(0.14, now + 0.04);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + dur * 0.9);
+
+    voice.connect(f1);
+    voiceSub.connect(f1);
+    voice.connect(f2);
+    f1.connect(voiceGain);
+    f2.connect(voiceGain);
+    voiceGain.connect(this.masterGain);
+
+    noise.connect(noiseFilter);
+    noiseFilter.connect(noiseGain);
+    noiseGain.connect(this.masterGain);
+
+    voice.start(now);
+    voiceSub.start(now);
+    lfo.start(now);
+    noise.start(now);
+
+    voice.stop(now + dur + 0.03);
+    voiceSub.stop(now + dur + 0.03);
+    lfo.stop(now + dur + 0.03);
+    noise.stop(now + dur + 0.03);
+  }
+
   public playKeyStab() {
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return;
@@ -462,6 +566,80 @@ class SoundEngine {
     gain.connect(this.masterGain);
     osc.start(now);
     osc.stop(now + 0.08);
+  }
+
+  public playGatlingAssemble(completed: boolean) {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+
+    const notes = completed ? [280, 420, 560, 740] : [220, 330];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.055);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.15, now + idx * 0.055 + 0.07);
+
+      gain.gain.setValueAtTime(0.001, now + idx * 0.055);
+      gain.gain.linearRampToValueAtTime(0.18, now + idx * 0.055 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.055 + 0.14);
+
+      osc.connect(gain);
+      gain.connect(this.masterGain!);
+      osc.start(now + idx * 0.055);
+      osc.stop(now + idx * 0.055 + 0.16);
+    });
+  }
+
+  private lastGatlingAt = 0;
+
+  public playGatlingShot(distant = false) {
+    const nowMs = performance.now();
+    const minGap = distant ? 150 : 65;
+    if (nowMs - this.lastGatlingAt < minGap) return;
+    this.lastGatlingAt = nowMs;
+
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+
+    const vol = distant ? 0.09 : 0.24;
+
+    // Punchy mechanical breech thump
+    const thump = ctx.createOscillator();
+    const thumpGain = ctx.createGain();
+    thump.type = 'sawtooth';
+    thump.frequency.setValueAtTime(distant ? 140 : 185 + Math.random() * 25, now);
+    thump.frequency.exponentialRampToValueAtTime(48, now + 0.065);
+    thumpGain.gain.setValueAtTime(vol, now);
+    thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    thump.connect(thumpGain);
+    thumpGain.connect(this.masterGain);
+    thump.start(now);
+    thump.stop(now + 0.08);
+
+    // Sharp gunpowder crack noise burst
+    const len = Math.floor(ctx.sampleRate * 0.055);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      ch[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = distant ? 1100 : 1900;
+    filter.Q.value = 1.2;
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(vol * 0.85, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+    noise.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(this.masterGain);
+    noise.start(now);
+    noise.stop(now + 0.06);
   }
 }
 

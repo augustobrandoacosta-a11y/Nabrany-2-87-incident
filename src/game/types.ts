@@ -36,9 +36,20 @@ export interface InteractPrompt {
   progress: number; // 0 to 1
 }
 
-export type DialogueKind = 'CHASE' | 'KILL' | 'POSSESS' | 'CAM' | 'SYSTEM';
+export type DialogueKind = 'PEACEFUL' | 'CHASE' | 'KILL' | 'POSSESS' | 'CAM' | 'SYSTEM';
 
 export type GrabberKind = 'KEY_ALIEN' | 'POSSESSED';
+
+export interface DeceasedPhotoData {
+  id: number;
+  index: number; // 0..99 for crew, 999 for player
+  name: string;
+  role: string;
+  suitColor: string;
+  cause: string;
+  room: string;
+  snapshotDataUrl?: string;
+}
 
 export interface HudSnapshot {
   phase: GamePhase;
@@ -65,12 +76,22 @@ export interface HudSnapshot {
   crewPossessedCount: number;
   crewDeadCount: number;
   crewEvacuatedCount: number;
+  crewArmedCount: number;
+  keyAlienCount: number;
+  keyAlienActiveCount: number;
+  playerHasGatling: boolean;
+  gatlingAssemblyStep: number;
+  gatlingAmmo: number;
+  gatlingMaxAmmo: number;
+  gatlingReloading: boolean;
   transmissionAlert: {
     speaker: string;
     message: string;
     kind: DialogueKind;
     id: number;
   } | null;
+  recentDeceased: DeceasedPhotoData | null;
+  playerDeceased: DeceasedPhotoData | null;
   dangerProximity: number; // 0 to 1
   deathReason: string;
   muted: boolean;

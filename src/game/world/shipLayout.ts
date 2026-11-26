@@ -9,8 +9,10 @@ import {
 import {
   createEscapePodModel,
   createExternalSpaceshipModel,
+  createGatlingGunModel,
   createSetupTerminalModel,
   createTeleporterPadModel,
+  GatlingGunRig,
 } from '../models/CrewAndShipModels';
 
 export interface WallAABB {
@@ -42,6 +44,9 @@ export interface WorldRefs {
   shipTeleporterRings: THREE.Mesh[];
   cameraConsolePos: THREE.Vector3;
   cameraConsoleLight: THREE.PointLight;
+  armoryBenchPos: THREE.Vector3;
+  armoryBenchLight: THREE.PointLight;
+  armoryDisplayGun: GatlingGunRig;
   escapePodPos: THREE.Vector3;
   escapePodGroup: THREE.Group;
   escapePodThruster: THREE.Mesh;
@@ -258,7 +263,7 @@ export function buildGameWorld(
   shipGroup.add(shipCeiling);
 
   // Outer perimeter bulkheads
-  addWallBox(-23.5, -5.5, 1, 33); // West outer wall (Camera Room)
+  addWallBox(-23.5, 0.5, 1, 45); // West outer wall (Camera Room + Armory)
   addWallBox(23.5, -5.5, 1, 33); // East outer wall (Escape Pod Bay)
 
   // North wall with Panoramic Bridge Glass Window (x: -6.5 to +6.5)
@@ -271,10 +276,15 @@ export function buildGameWorld(
   bridgeGlass.material.side = THREE.DoubleSide;
   shipGroup.add(bridgeGlass);
 
-  // South outer walls & Teleporter Receiving Bay walls
-  addWallBox(-15, 10.5, 18, 1); // SW wall
+  // South outer walls & Armory / Teleporter Receiving Bay walls
+  // SW bulkhead (z = 10.5) has a 5m doorway into the Armory at x: [-19, -14]
+  addWallBox(-21.5, 10.5, 5, 1);
+  addWallBox(-10.25, 10.5, 7.5, 1);
+  addWallBox(-15, 22.5, 18, 1); // Armory South outer wall
   addWallBox(15, 10.5, 18, 1); // SE wall
-  addWallBox(-6.5, 16.5, 1, 13); // Teleporter Bay West
+  // Teleporter Bay West wall (x = -6.5) has a 4m doorway into the Armory at z: [14, 18]
+  addWallBox(-6.5, 12.25, 1, 3.5);
+  addWallBox(-6.5, 20.25, 1, 4.5);
   addWallBox(6.5, 16.5, 1, 13); // Teleporter Bay East
   addWallBox(0, 22.5, 14, 1); // Teleporter Bay South
 
@@ -331,6 +341,8 @@ export function buildGameWorld(
   addSign('◄ CAMERA ROOM', '#34d399', -6.8, 3.6, -6, Math.PI / 2);
   addSign('ESCAPE POD BAY ►', '#f59e0b', 6.8, 3.6, -6, -Math.PI / 2);
   addSign('BRIDGE VIEWPORT', '#38bdf8', 0, 3.9, -21.5, 0, 3.8, 0.65);
+  addSign('ARMORY // GATLING ▼', '#f97316', -16.5, 3.6, 9.9, 0, 3.8, 0.68);
+  addSign('◄ ARMORY BAY', '#f97316', -5.9, 3.6, 16, Math.PI / 2, 3.2, 0.68);
 
   // Glowing floor directional conduit strips (offset y = 0.02 + polygonOffset to avoid Z-fighting)
   const addFloorStrip = (x: number, z: number, w: number, d: number, color: number) => {
@@ -350,6 +362,8 @@ export function buildGameWorld(
   addFloorStrip(0, -1, 0.25, 32, 0x38bdf8); // Main spine cyan
   addFloorStrip(-9.5, -6, 12, 0.25, 0x34d399); // West to Camera Room emerald
   addFloorStrip(9.5, -6, 12, 0.25, 0xf59e0b); // East to Escape Pod Bay amber
+  addFloorStrip(-16.5, 11.5, 0.25, 11, 0xf97316); // SW corridor to Armory orange
+  addFloorStrip(-8.5, 16, 14, 0.25, 0xf97316); // Teleporter Bay to Armory orange
 
   // Receiving Teleporter Pad inside ship (South Bay)
   const shipTeleporter = createTeleporterPadModel();
@@ -382,6 +396,70 @@ export function buildGameWorld(
   const cameraConsoleLight = new THREE.PointLight(0x10b981, 2.2, 11);
   cameraConsoleLight.position.set(-18.8, 2.6, -6);
   shipGroup.add(cameraConsoleLight);
+
+  // =========================================================
+  // 4B. ARMORY & GATLING ASSEMBLY BAY (SOUTH-WEST WING)
+  // =========================================================
+  const armoryBenchPos = new THREE.Vector3(-16.5, 0, 18.8);
+  const benchMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    metalness: 0.8,
+    roughness: 0.3,
+  });
+  const orangeMat = new THREE.MeshStandardMaterial({
+    color: 0xf97316,
+    emissive: 0x9a3412,
+    emissiveIntensity: 0.45,
+    metalness: 0.4,
+    roughness: 0.4,
+  });
+
+  // Heavy Gatling Assembly Workbench
+  const bench = new THREE.Mesh(new THREE.BoxGeometry(3.8, 1.0, 1.8), benchMat);
+  bench.position.set(-16.5, 0.5, 19.6);
+  bench.castShadow = true;
+  bench.receiveShadow = true;
+  shipGroup.add(bench);
+  shipWalls.push({ minX: -18.5, maxX: -14.5, minZ: 18.6, maxZ: 20.6 });
+
+  const benchTrim = new THREE.Mesh(new THREE.BoxGeometry(3.86, 0.1, 1.86), orangeMat);
+  benchTrim.position.set(-16.5, 0.98, 19.6);
+  shipGroup.add(benchTrim);
+
+  // Featured Gatling Gun mounted on the Assembly Workbench
+  const armoryDisplayGun = createGatlingGunModel();
+  armoryDisplayGun.group.position.set(-16.5, 1.24, 19.55);
+  armoryDisplayGun.group.rotation.y = Math.PI * 0.35;
+  armoryDisplayGun.group.scale.setScalar(1.25);
+  shipGroup.add(armoryDisplayGun.group);
+
+  // Weapon Racks & Ammo Crates along West Wall of Armory
+  const rack = new THREE.Mesh(new THREE.BoxGeometry(1.1, 2.5, 5.2), benchMat);
+  rack.position.set(-22.4, 1.25, 16.5);
+  rack.castShadow = true;
+  shipGroup.add(rack);
+  shipWalls.push({ minX: -23.1, maxX: -21.7, minZ: 13.8, maxZ: 19.2 });
+
+  [14.8, 16.5, 18.2].forEach((zOff) => {
+    const rackGun = createGatlingGunModel();
+    rackGun.group.position.set(-21.65, 1.35, zOff);
+    rackGun.group.rotation.y = -Math.PI / 2;
+    rackGun.group.rotation.x = 0.35;
+    shipGroup.add(rackGun.group);
+  });
+
+  // Ammo crates near the South-East Armory corner
+  [-11.5, -10.2].forEach((cx, idx) => {
+    const crate = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.85, 1.0), orangeMat);
+    crate.position.set(cx, 0.425, 20.9 - idx * 0.25);
+    crate.castShadow = true;
+    shipGroup.add(crate);
+    shipWalls.push({ minX: cx - 0.55, maxX: cx + 0.55, minZ: 20.1, maxZ: 21.6 });
+  });
+
+  const armoryBenchLight = new THREE.PointLight(0xf97316, 2.8, 14);
+  armoryBenchLight.position.set(-16.5, 2.9, 17.8);
+  shipGroup.add(armoryBenchLight);
 
   // =========================================================
   // 5. ESCAPE POD BAY (EAST WING) & 3 SETUP TERMINALS
@@ -424,6 +502,7 @@ export function buildGameWorld(
     [17, 3.8, -6, 0xf59e0b], // Escape pod bay
     [-16, 3.8, 7, 0x94a3b8],
     [16, 3.8, 7, 0x94a3b8],
+    [-15, 3.8, 16.5, 0xf97316], // Armory warm light
   ];
 
   lightPositions.forEach(([x, y, z, color]) => {
@@ -438,7 +517,7 @@ export function buildGameWorld(
   // =========================================================
   const waypoints = new Map<string, ShipWaypoint>();
   const wpDefs: Array<[string, number, number, string[]]> = [
-    ['TELE', 0, 15, ['HUB_S']],
+    ['TELE', 0, 15, ['HUB_S', 'ARMORY_N']],
     ['HUB_S', 0, 7, ['TELE', 'HUB_C', 'CAM_S', 'POD_S']],
     ['HUB_C', 0, -6, ['HUB_S', 'HUB_N', 'CORR_W', 'CORR_E']],
     ['HUB_N', 0, -17, ['HUB_C', 'CAM_N', 'POD_N']],
@@ -446,7 +525,9 @@ export function buildGameWorld(
     ['CORR_E', 9.5, -6, ['HUB_C', 'POD_C']],
     ['CAM_N', -16.5, -17, ['HUB_N', 'CAM_C']],
     ['CAM_C', -16.5, -6, ['CAM_N', 'CAM_S', 'CORR_W']],
-    ['CAM_S', -16.5, 7, ['CAM_C', 'HUB_S']],
+    ['CAM_S', -16.5, 7, ['CAM_C', 'HUB_S', 'ARMORY_N']],
+    ['ARMORY_N', -16.5, 15.2, ['CAM_S', 'ARMORY_W', 'TELE']],
+    ['ARMORY_W', -19.2, 17.5, ['ARMORY_N']],
     ['POD_N', 16.5, -17, ['HUB_N', 'POD_C']],
     ['POD_C', 16.5, -6, ['POD_N', 'POD_S', 'CORR_E']],
     ['POD_S', 16.5, 7, ['POD_C', 'HUB_S']],
@@ -457,6 +538,7 @@ export function buildGameWorld(
 
   const getRoomName = (pos: THREE.Vector3): string => {
     if (pos.z > 40) return 'Orbital Boarding Dock';
+    if (pos.x < -6.5 && pos.z > 10.5) return 'Armory & Weapons Bay';
     if (pos.z > 10.5) return 'Teleporter Receiving Bay';
     if (pos.x < -12) return 'Camera & Security Room';
     if (pos.x > 12) return 'Escape Pod Bay';
@@ -471,6 +553,9 @@ export function buildGameWorld(
     shipTeleporterRings: shipTeleporter.rings,
     cameraConsolePos,
     cameraConsoleLight,
+    armoryBenchPos,
+    armoryBenchLight,
+    armoryDisplayGun,
     escapePodPos,
     escapePodGroup: escapePod.group,
     escapePodThruster: escapePod.thrusterGlow,

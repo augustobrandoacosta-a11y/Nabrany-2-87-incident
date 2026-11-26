@@ -27,6 +27,8 @@ export class InstancedCrewManager {
   private leftLegMesh: THREE.InstancedMesh;
   private rightLegMesh: THREE.InstancedMesh;
   private keyCrestMesh: THREE.InstancedMesh;
+  private gatlingBodyMesh: THREE.InstancedMesh;
+  private gatlingBarrelMesh: THREE.InstancedMesh;
 
   private suitColors: THREE.Color[] = [];
 
@@ -66,6 +68,24 @@ export class InstancedCrewManager {
       crestMat,
       count
     );
+    const gunBodyMat = new THREE.MeshStandardMaterial({
+      color: 0xf97316,
+      metalness: 0.72,
+      roughness: 0.32,
+    });
+    const gunBarrelMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      metalness: 0.9,
+      roughness: 0.22,
+    });
+    this.gatlingBodyMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.22, 0.22, 0.42),
+      gunBodyMat,
+      count
+    );
+    const gunBarrelGeo = new THREE.CylinderGeometry(0.08, 0.08, 0.65, 8);
+    gunBarrelGeo.rotateX(Math.PI / 2);
+    this.gatlingBarrelMesh = new THREE.InstancedMesh(gunBarrelGeo, gunBarrelMat, count);
 
     const allMeshes = [
       this.torsoMesh,
@@ -75,6 +95,8 @@ export class InstancedCrewManager {
       this.leftLegMesh,
       this.rightLegMesh,
       this.keyCrestMesh,
+      this.gatlingBodyMesh,
+      this.gatlingBarrelMesh,
     ];
 
     allMeshes.forEach((m) => {
@@ -148,7 +170,8 @@ export class InstancedCrewManager {
     time: number,
     phaseOffset: number,
     moving: boolean,
-    status: CrewStatus
+    status: CrewStatus,
+    hasGatling = false
   ) {
     const sinY = Math.sin(yaw);
     const cosY = Math.cos(yaw);
@@ -197,11 +220,13 @@ export class InstancedCrewManager {
       _mat4.compose(_pos, _quat, _scale);
       this.rightLegMesh.setMatrixAt(index, _mat4);
 
-      // Hide spectral crest
+      // Hide spectral crest & Gatling gun
       _pos.set(worldPos.x, worldPos.y + 0.1, worldPos.z);
       _scale.set(0.0001, 0.0001, 0.0001);
       _mat4.compose(_pos, _quat, _scale);
       this.keyCrestMesh.setMatrixAt(index, _mat4);
+      this.gatlingBodyMesh.setMatrixAt(index, _mat4);
+      this.gatlingBarrelMesh.setMatrixAt(index, _mat4);
       return;
     }
 
@@ -265,6 +290,36 @@ export class InstancedCrewManager {
     }
     _mat4.compose(_pos, _quat, _scale);
     this.keyCrestMesh.setMatrixAt(index, _mat4);
+
+    // Gatling Gun held forward by armed ALIVE crewmates
+    if (hasGatling && !possessed) {
+      _euler.set(0, yaw, 0);
+      _quat.setFromEuler(_euler);
+      _scale.set(1, 1, 1);
+      _pos.set(
+        worldPos.x + sinY * 0.36 + cosY * 0.18,
+        worldPos.y + 0.94,
+        worldPos.z + cosY * 0.36 - sinY * 0.18
+      );
+      _mat4.compose(_pos, _quat, _scale);
+      this.gatlingBodyMesh.setMatrixAt(index, _mat4);
+
+      _pos.set(
+        worldPos.x + sinY * 0.72 + cosY * 0.18,
+        worldPos.y + 0.94,
+        worldPos.z + cosY * 0.72 - sinY * 0.18
+      );
+      _euler.set(0, yaw, time * 10 + phaseOffset, 'YXZ');
+      _quat.setFromEuler(_euler);
+      _mat4.compose(_pos, _quat, _scale);
+      this.gatlingBarrelMesh.setMatrixAt(index, _mat4);
+    } else {
+      _pos.set(worldPos.x, worldPos.y + 0.5, worldPos.z);
+      _scale.set(0.0001, 0.0001, 0.0001);
+      _mat4.compose(_pos, _quat, _scale);
+      this.gatlingBodyMesh.setMatrixAt(index, _mat4);
+      this.gatlingBarrelMesh.setMatrixAt(index, _mat4);
+    }
   }
 
   public commitMatrices() {
@@ -275,6 +330,8 @@ export class InstancedCrewManager {
     this.leftLegMesh.instanceMatrix.needsUpdate = true;
     this.rightLegMesh.instanceMatrix.needsUpdate = true;
     this.keyCrestMesh.instanceMatrix.needsUpdate = true;
+    this.gatlingBodyMesh.instanceMatrix.needsUpdate = true;
+    this.gatlingBarrelMesh.instanceMatrix.needsUpdate = true;
   }
 
   public dispose() {
@@ -286,6 +343,8 @@ export class InstancedCrewManager {
       this.leftLegMesh,
       this.rightLegMesh,
       this.keyCrestMesh,
+      this.gatlingBodyMesh,
+      this.gatlingBarrelMesh,
     ].forEach((m) => {
       m.geometry.dispose();
       if (Array.isArray(m.material)) m.material.forEach((mt) => mt.dispose());

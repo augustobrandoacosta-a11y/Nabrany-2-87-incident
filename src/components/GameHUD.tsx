@@ -3,11 +3,13 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Crosshair,
   Eye,
   Footprints,
   KeyRound,
   Monitor,
   Radio,
+  RotateCw,
   ShieldAlert,
   Smartphone,
   Volume2,
@@ -15,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { ControlMode, HudSnapshot } from '../game/types';
+import { DeceasedPhoto } from './DeceasedPhoto';
 
 interface GameHUDProps {
   hud: HudSnapshot;
@@ -27,6 +30,8 @@ interface GameHUDProps {
   onMobileSprint: (sprinting: boolean) => void;
   onMobileLook: (dx: number, dy: number) => void;
   onAttemptEscape: () => void;
+  onFireGatling: (firing: boolean) => void;
+  onReloadGatling: () => void;
 }
 
 export const GameHUD: React.FC<GameHUDProps> = ({
@@ -40,6 +45,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onMobileSprint,
   onMobileLook,
   onAttemptEscape,
+  onFireGatling,
+  onReloadGatling,
 }) => {
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [sprintLocked, setSprintLocked] = useState(false);
@@ -67,12 +74,27 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   // phase transitions (e.g. TELEPORTING -> inside spaceship) never orphan a pointerId.
   useEffect(() => {
     lookPointerId.current = null;
+    onFireGatling(false);
     if (joyPointerId.current !== null) {
       joyPointerId.current = null;
       setJoyKnob({ x: 0, y: 0 });
       onMobileMove(0, 0);
     }
-  }, [hud.phase, hud.controlMode, onMobileMove]);
+  }, [hud.phase, hud.controlMode, onMobileMove, onFireGatling]);
+
+  const [showCrewDeceased, setShowCrewDeceased] = useState(false);
+
+  useEffect(() => {
+    if (!hud.recentDeceased) {
+      setShowCrewDeceased(false);
+      return;
+    }
+    setShowCrewDeceased(true);
+    const timer = window.setTimeout(() => {
+      setShowCrewDeceased(false);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [hud.recentDeceased]);
 
   if (hud.phase === 'TITLE' || hud.phase === 'DEAD' || hud.phase === 'VICTORY') {
     return null;
@@ -246,6 +268,15 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   </span>
                   <span>Alive</span>
                 </div>
+                {hud.crewArmedCount > 0 && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                    <div className="flex items-center gap-1 font-semibold text-amber-300">
+                      <span className="font-mono-tabular">{hud.crewArmedCount}</span>
+                      <span>Armed</span>
+                    </div>
+                  </>
+                )}
                 {hud.crewEvacuatedCount > 0 && (
                   <>
                     <span aria-hidden="true" className="text-slate-600">·</span>
@@ -271,6 +302,18 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       <AlertTriangle className="h-3.5 w-3.5 text-red-400" />
                       <span className="font-mono-tabular">{hud.crewPossessedCount}</span>
                       <span>Possessed</span>
+                    </div>
+                  </>
+                )}
+                {hud.keyAlienCount > 0 && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-600">·</span>
+                    <div className="flex items-center gap-1 font-semibold text-red-400">
+                      <KeyRound className="h-3.5 w-3.5 text-red-400" />
+                      <span className="font-mono-tabular">
+                        {hud.keyAlienActiveCount}/{hud.keyAlienCount}
+                      </span>
+                      <span>Keys</span>
                     </div>
                   </>
                 )}
@@ -359,29 +402,35 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         {hud.transmissionAlert && (() => {
           const kind = hud.transmissionAlert.kind;
           const style =
-            kind === 'CAM'
+            kind === 'PEACEFUL'
               ? {
-                  box: 'border-emerald-500/75 bg-[#061410]/95',
-                  speaker: 'text-emerald-400',
-                  msg: 'text-emerald-100',
+                  box: 'border-teal-400/75 bg-[#06181a]/92',
+                  speaker: 'text-teal-300',
+                  msg: 'text-teal-50',
                 }
-              : kind === 'CHASE'
+              : kind === 'CAM'
                 ? {
-                    box: 'border-amber-500/80 bg-[#181106]/95',
-                    speaker: 'text-amber-400',
-                    msg: 'text-amber-100',
+                    box: 'border-emerald-500/75 bg-[#061410]/95',
+                    speaker: 'text-emerald-400',
+                    msg: 'text-emerald-100',
                   }
-                : kind === 'SYSTEM'
+                : kind === 'CHASE'
                   ? {
-                      box: 'border-sky-500/75 bg-[#07111c]/95',
-                      speaker: 'text-sky-400',
-                      msg: 'text-slate-100',
+                      box: 'border-amber-500/80 bg-[#181106]/95',
+                      speaker: 'text-amber-400',
+                      msg: 'text-amber-100',
                     }
-                  : {
-                      box: 'border-red-500/75 bg-[#18080b]/95',
-                      speaker: 'text-red-400',
-                      msg: 'text-amber-200',
-                    };
+                  : kind === 'SYSTEM'
+                    ? {
+                        box: 'border-sky-500/75 bg-[#07111c]/95',
+                        speaker: 'text-sky-400',
+                        msg: 'text-slate-100',
+                      }
+                    : {
+                        box: 'border-red-500/75 bg-[#18080b]/95',
+                        speaker: 'text-red-400',
+                        msg: 'text-amber-200',
+                      };
           return (
             <div className={`max-w-lg rounded-lg border px-5 py-2.5 text-center shadow-xl ${style.box}`}>
               <div className={`flex items-center justify-center gap-2 text-xs font-semibold ${style.speaker}`}>
@@ -427,6 +476,34 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             </div>
           </div>
         )}
+
+        {/* Big Centered Crew Deceased Photo (fixed overlay so movement controls never shift or get blocked) */}
+        {showCrewDeceased &&
+          hud.recentDeceased &&
+          hud.phase !== 'CAMERA_REVEAL' &&
+          hud.phase !== 'GRABBED' &&
+          hud.phase !== 'STABBING' &&
+          hud.phase !== 'TELEPORTING' && (
+            <div className="pointer-events-none fixed inset-0 z-[5] flex items-center justify-center p-4 select-none">
+              <div className="pointer-events-none flex flex-col items-center rounded-xl border-2 border-red-500/85 bg-[#16070a]/90 px-5 py-4 text-center shadow-2xl">
+                <div className="text-xs font-bold tracking-widest text-red-400">
+                  CREW MEMBER DECEASED
+                </div>
+                <DeceasedPhoto
+                  personIndex={hud.recentDeceased.index}
+                  name={hud.recentDeceased.name}
+                  suitColor={hud.recentDeceased.suitColor}
+                  className="mt-2.5 h-52 w-44 sm:h-64 sm:w-52 shadow-xl"
+                />
+                <div className="font-display mt-2.5 text-lg sm:text-xl font-bold text-white">
+                  {hud.recentDeceased.name} · {hud.recentDeceased.role}
+                </div>
+                <div className="mt-0.5 text-xs sm:text-sm font-medium text-red-200">
+                  {hud.recentDeceased.cause} · {hud.recentDeceased.room}
+                </div>
+              </div>
+            </div>
+          )}
 
         {/* Grabbed Struggle Prompt (Computer: Escape Key | Mobile: Escape Key Aliens / Escape Possessed UI Button) */}
         {hud.phase === 'GRABBED' && (() => {
@@ -569,7 +646,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </div>
 
           {/* Bottom-Right Mobile Action Buttons (>= 44px touch targets) */}
-          <div className="pointer-events-auto flex flex-col items-end gap-2.5">
+          <div className="pointer-events-auto flex flex-col items-end gap-2">
             {hud.interactPrompt && (
               <button
                 type="button"
@@ -579,6 +656,49 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 <KeyRound className="h-4 w-4" />
                 <span>Interact</span>
               </button>
+            )}
+
+            {hud.playerHasGatling && (
+              <div className="flex items-center gap-2">
+                {hud.gatlingAmmo < hud.gatlingMaxAmmo && !hud.gatlingReloading && (
+                  <button
+                    type="button"
+                    onClick={onReloadGatling}
+                    className="flex min-h-[48px] items-center gap-1.5 rounded-xl border border-slate-500 bg-[#090d16]/90 px-3.5 py-2.5 text-xs font-bold text-slate-100 shadow-lg active:scale-95 touch-none select-none whitespace-nowrap shrink-0"
+                  >
+                    <RotateCw className="h-4 w-4 text-amber-400" />
+                    <span>Reload</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    } catch {
+                      // Ignore synthetic pointer capture errors
+                    }
+                    onFireGatling(true);
+                  }}
+                  onPointerUp={() => onFireGatling(false)}
+                  onPointerCancel={() => onFireGatling(false)}
+                  onLostPointerCapture={() => onFireGatling(false)}
+                  className={`flex min-h-[52px] min-w-[104px] items-center justify-center gap-1.5 rounded-xl border-2 px-4 py-2.5 text-xs font-extrabold shadow-xl transition-transform active:scale-95 touch-none select-none whitespace-nowrap shrink-0 ${
+                    hud.gatlingReloading
+                      ? 'border-slate-600 bg-slate-800/90 text-slate-300'
+                      : 'border-amber-300 bg-amber-500 text-slate-950'
+                  }`}
+                >
+                  <Crosshair className="h-4 w-4" />
+                  <span className="font-mono-tabular">
+                    {hud.gatlingReloading
+                      ? 'Reloading...'
+                      : `Fire (${hud.gatlingAmmo})`}
+                  </span>
+                </button>
+              </div>
             )}
 
             <div className="flex items-center gap-2.5">
@@ -665,6 +785,21 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 </span>
               </button>
 
+              {hud.playerHasGatling && (
+                <>
+                  <span aria-hidden="true" className="text-slate-700">|</span>
+                  <div className="flex items-center gap-2 text-xs">
+                    <Crosshair className="h-3.5 w-3.5 text-amber-400" />
+                    <span className="font-semibold text-amber-300">Gatling</span>
+                    <span className="font-mono-tabular font-semibold text-slate-200">
+                      {hud.gatlingReloading
+                        ? 'Reloading...'
+                        : `${hud.gatlingAmmo}/${hud.gatlingMaxAmmo}`}
+                    </span>
+                  </div>
+                </>
+              )}
+
               <span aria-hidden="true" className="text-slate-700 hidden md:inline">|</span>
 
               {/* Concise Controls Reference */}
@@ -676,6 +811,12 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 <span>Shift Sprint</span>
                 <span aria-hidden="true">·</span>
                 <span>E Interact</span>
+                {hud.playerHasGatling && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-amber-300">Left-Click / G Fire · R Reload</span>
+                  </>
+                )}
               </div>
             </div>
           )}

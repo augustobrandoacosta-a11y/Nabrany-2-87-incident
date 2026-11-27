@@ -16,6 +16,11 @@ const VISOR_DEAD = new THREE.Color(0x0f172a);
 const TORSO_POSSESSED = new THREE.Color(0x7f1d1d);
 const TORSO_DEAD = new THREE.Color(0x2d1115);
 
+const HP_CREW_HIGH = new THREE.Color(0x10b981);
+const HP_CREW_MID = new THREE.Color(0xf59e0b);
+const HP_CREW_LOW = new THREE.Color(0xef4444);
+const HP_CREW_POSSESSED = new THREE.Color(0xd946ef);
+
 export class InstancedCrewManager {
   public readonly count: number;
   private group = new THREE.Group();
@@ -29,6 +34,8 @@ export class InstancedCrewManager {
   private keyCrestMesh: THREE.InstancedMesh;
   private gatlingBodyMesh: THREE.InstancedMesh;
   private gatlingBarrelMesh: THREE.InstancedMesh;
+  private hpBgMesh: THREE.InstancedMesh;
+  private hpFillMesh: THREE.InstancedMesh;
 
   private suitColors: THREE.Color[] = [];
 
@@ -87,6 +94,19 @@ export class InstancedCrewManager {
     gunBarrelGeo.rotateX(Math.PI / 2);
     this.gatlingBarrelMesh = new THREE.InstancedMesh(gunBarrelGeo, gunBarrelMat, count);
 
+    const hpBgMat = new THREE.MeshBasicMaterial({
+      color: 0x090d16,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.85,
+    });
+    const hpFillMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+    });
+    this.hpBgMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.72, 0.08), hpBgMat, count);
+    this.hpFillMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.66, 0.05), hpFillMat, count);
+
     const allMeshes = [
       this.torsoMesh,
       this.packMesh,
@@ -97,12 +117,14 @@ export class InstancedCrewManager {
       this.keyCrestMesh,
       this.gatlingBodyMesh,
       this.gatlingBarrelMesh,
+      this.hpBgMesh,
+      this.hpFillMesh,
     ];
 
     allMeshes.forEach((m) => {
       m.frustumCulled = false;
       m.castShadow = false;
-      m.receiveShadow = true;
+      m.receiveShadow = m !== this.hpBgMesh && m !== this.hpFillMesh;
       this.group.add(m);
     });
 
@@ -113,12 +135,14 @@ export class InstancedCrewManager {
       this.leftLegMesh.setColorAt(i, c);
       this.rightLegMesh.setColorAt(i, c);
       this.visorMesh.setColorAt(i, VISOR_ALIVE);
+      this.hpFillMesh.setColorAt(i, HP_CREW_HIGH);
     }
 
     if (this.torsoMesh.instanceColor) this.torsoMesh.instanceColor.needsUpdate = true;
     if (this.leftLegMesh.instanceColor) this.leftLegMesh.instanceColor.needsUpdate = true;
     if (this.rightLegMesh.instanceColor) this.rightLegMesh.instanceColor.needsUpdate = true;
     if (this.visorMesh.instanceColor) this.visorMesh.instanceColor.needsUpdate = true;
+    if (this.hpFillMesh.instanceColor) this.hpFillMesh.instanceColor.needsUpdate = true;
 
     scene.add(this.group);
   }
@@ -171,7 +195,9 @@ export class InstancedCrewManager {
     phaseOffset: number,
     moving: boolean,
     status: CrewStatus,
-    hasGatling = false
+    hasGatling = false,
+    hpRatio = 1,
+    cameraYaw = 0
   ) {
     const sinY = Math.sin(yaw);
     const cosY = Math.cos(yaw);
@@ -220,13 +246,15 @@ export class InstancedCrewManager {
       _mat4.compose(_pos, _quat, _scale);
       this.rightLegMesh.setMatrixAt(index, _mat4);
 
-      // Hide spectral crest & Gatling gun
+      // Hide spectral crest, Gatling gun, and floating health bar
       _pos.set(worldPos.x, worldPos.y + 0.1, worldPos.z);
       _scale.set(0.0001, 0.0001, 0.0001);
       _mat4.compose(_pos, _quat, _scale);
       this.keyCrestMesh.setMatrixAt(index, _mat4);
       this.gatlingBodyMesh.setMatrixAt(index, _mat4);
       this.gatlingBarrelMesh.setMatrixAt(index, _mat4);
+      this.hpBgMesh.setMatrixAt(index, _mat4);
+      this.hpFillMesh.setMatrixAt(index, _mat4);
       return;
     }
 
@@ -320,6 +348,39 @@ export class InstancedCrewManager {
       this.gatlingBodyMesh.setMatrixAt(index, _mat4);
       this.gatlingBarrelMesh.setMatrixAt(index, _mat4);
     }
+
+    // Floating Billboard Health Bar above Crewmate
+    const clampedHp = Math.max(0, Math.min(1, hpRatio));
+    const barY = worldPos.y + (possessed ? 2.25 : 2.02);
+    _euler.set(0, cameraYaw, 0);
+    _quat.setFromEuler(_euler);
+    _scale.set(1, 1, 1);
+    _pos.set(worldPos.x, barY, worldPos.z);
+    _mat4.compose(_pos, _quat, _scale);
+    this.hpBgMesh.setMatrixAt(index, _mat4);
+
+    const cosCam = Math.cos(cameraYaw);
+    const sinCam = Math.sin(cameraYaw);
+    const leftShift = -(1 - clampedHp) * 0.33;
+    _pos.set(
+      worldPos.x + cosCam * leftShift + sinCam * 0.012,
+      barY,
+      worldPos.z - sinCam * leftShift + cosCam * 0.012
+    );
+    _scale.set(Math.max(0.001, clampedHp), 1, 1);
+    _mat4.compose(_pos, _quat, _scale);
+    this.hpFillMesh.setMatrixAt(index, _mat4);
+
+    this.hpFillMesh.setColorAt(
+      index,
+      possessed
+        ? HP_CREW_POSSESSED
+        : clampedHp > 0.55
+          ? HP_CREW_HIGH
+          : clampedHp > 0.25
+            ? HP_CREW_MID
+            : HP_CREW_LOW
+    );
   }
 
   public commitMatrices() {
@@ -332,6 +393,9 @@ export class InstancedCrewManager {
     this.keyCrestMesh.instanceMatrix.needsUpdate = true;
     this.gatlingBodyMesh.instanceMatrix.needsUpdate = true;
     this.gatlingBarrelMesh.instanceMatrix.needsUpdate = true;
+    this.hpBgMesh.instanceMatrix.needsUpdate = true;
+    this.hpFillMesh.instanceMatrix.needsUpdate = true;
+    if (this.hpFillMesh.instanceColor) this.hpFillMesh.instanceColor.needsUpdate = true;
   }
 
   public dispose() {
@@ -345,6 +409,8 @@ export class InstancedCrewManager {
       this.keyCrestMesh,
       this.gatlingBodyMesh,
       this.gatlingBarrelMesh,
+      this.hpBgMesh,
+      this.hpFillMesh,
     ].forEach((m) => {
       m.geometry.dispose();
       if (Array.isArray(m.material)) m.material.forEach((mt) => mt.dispose());

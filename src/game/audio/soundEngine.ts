@@ -6,6 +6,11 @@ class SoundEngine {
   private muted = false;
   private lastFootstep = 0;
   private lastTtsAt = 0;
+  private gunClip: HTMLAudioElement | null = null;
+  private reloadClip: HTMLAudioElement | null = null;
+  private t5CountdownClip: HTMLAudioElement | null = null;
+  private gunShotBuffer: AudioBuffer | null = null;
+  private gunShotLoading = false;
 
   private ensureContext(): AudioContext | null {
     if (this.muted) return null;
@@ -22,13 +27,31 @@ class SoundEngine {
     if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
+    if (this.ctx) {
+      this.preloadGunShotBuffer(this.ctx);
+    }
     return this.ctx;
+  }
+
+  private preloadGunShotBuffer(ctx: AudioContext) {
+    if (this.gunShotBuffer || this.gunShotLoading || typeof fetch === 'undefined') return;
+    this.gunShotLoading = true;
+    fetch('/assets/aistudio/u_62htdrvg4y-gun-shot-359196_70c1038b.mp3')
+      .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error('Failed to load gun SFX'))))
+      .then((buf) => ctx.decodeAudioData(buf))
+      .then((decoded) => {
+        this.gunShotBuffer = decoded;
+      })
+      .catch(() => {
+        this.gunShotLoading = false;
+      });
   }
 
   public setMuted(muted: boolean) {
     this.muted = muted;
     if (muted) {
       this.stopAllSpeech();
+      this.stopT5Countdown();
     }
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.42, this.ctx.currentTime, 0.05);
@@ -39,6 +62,17 @@ class SoundEngine {
     return this.muted;
   }
 
+  public stopT5Countdown() {
+    if (this.t5CountdownClip && !this.t5CountdownClip.paused) {
+      try {
+        this.t5CountdownClip.pause();
+        this.t5CountdownClip.currentTime = 0;
+      } catch {
+        // Ignore pause errors
+      }
+    }
+  }
+
   public stopAllSpeech() {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -47,11 +81,92 @@ class SoundEngine {
         // Ignore TTS cancel errors in restricted browser frames
       }
     }
+    [this.gunClip, this.reloadClip].forEach((clip) => {
+      if (clip && !clip.paused) {
+        try {
+          clip.pause();
+          clip.currentTime = 0;
+        } catch {
+          // Ignore pause errors
+        }
+      }
+    });
+  }
+
+  private playVoiceClip(
+    existing: HTMLAudioElement | null,
+    src: string,
+    assign: (el: HTMLAudioElement) => void,
+    fallbackText: string
+  ) {
+    if (this.muted || typeof window === 'undefined' || typeof Audio === 'undefined') return;
+    this.stopAllSpeech();
+    try {
+      const clip = existing ?? new Audio(src);
+      if (!existing) {
+        clip.preload = 'auto';
+        assign(clip);
+      }
+      clip.volume = 1.0;
+      clip.currentTime = 0;
+      const playPromise = clip.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          this.speakDialogue(fallbackText, 'SHOUT', true);
+        });
+      }
+    } catch {
+      this.speakDialogue(fallbackText, 'SHOUT', true);
+    }
+  }
+
+  public playCaseOhGunClip() {
+    this.playVoiceClip(
+      this.gunClip,
+      '/assets/aistudio/CaseOh-2026-11-27-17-25-_angry_-I-GOT-A-GUNNNN__e72e8c3a.mp3',
+      (el) => {
+        this.gunClip = el;
+      },
+      'I GOT A GUNN!!!'
+    );
+  }
+
+  public playCaseOhReloadClip() {
+    this.playVoiceClip(
+      this.reloadClip,
+      '/assets/aistudio/CaseOh-2026-11-27-17-26-_angry_RELOADING___bcb1483c.mp3',
+      (el) => {
+        this.reloadClip = el;
+      },
+      'RELOADING!'
+    );
+  }
+
+  public playT5CountdownClip() {
+    if (this.muted || typeof window === 'undefined' || typeof Audio === 'undefined') return;
+    this.stopAllSpeech();
+    try {
+      const clip = this.t5CountdownClip ?? new Audio('/assets/aistudio/t5_countdown.mp3');
+      if (!this.t5CountdownClip) {
+        clip.preload = 'auto';
+        this.t5CountdownClip = clip;
+      }
+      clip.volume = 1.0;
+      clip.currentTime = 0;
+      const playPromise = clip.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          this.speakCountdownNumber(5);
+        });
+      }
+    } catch {
+      this.speakCountdownNumber(5);
+    }
   }
 
   public speakDialogue(
     text: string,
-    tone: 'PEACEFUL' | 'PANIC' | 'DYING' | 'CREW' | 'POSSESSED' = 'CREW',
+    tone: 'PEACEFUL' | 'PANIC' | 'DYING' | 'CREW' | 'POSSESSED' | 'SHOUT' = 'CREW',
     priority = false
   ) {
     if (this.muted || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
@@ -70,7 +185,7 @@ class SoundEngine {
       this.lastTtsAt = nowMs;
 
       const utter = new SpeechSynthesisUtterance(text);
-      utter.volume = 0.88;
+      utter.volume = 0.9;
       if (tone === 'PEACEFUL') {
         utter.rate = 1.02;
         utter.pitch = 1.06 + Math.random() * 0.1;
@@ -83,11 +198,101 @@ class SoundEngine {
       } else if (tone === 'POSSESSED') {
         utter.rate = 0.78;
         utter.pitch = 0.56;
+      } else if (tone === 'SHOUT') {
+        const screamText = text
+          .replace(/GUNN+!*/gi, 'GUUUUNNN!!!')
+          .replace(/RELOADING!*/gi, 'REE-LOOOADING!!!');
+        utter.text = screamText;
+        utter.rate = 1.38;
+        utter.pitch = 1.56;
+        utter.volume = 1.0;
+        this.playAngryScreamBoost();
       } else {
         utter.rate = 1.08;
         utter.pitch = 1.0;
       }
 
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // Gracefully ignore if browser blocks TTS before gesture
+    }
+  }
+
+  private playAngryScreamBoost() {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+    const dur = 0.48;
+
+    const osc = ctx.createOscillator();
+    const oscSub = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    oscSub.type = 'sawtooth';
+
+    osc.frequency.setValueAtTime(240, now);
+    osc.frequency.exponentialRampToValueAtTime(520, now + 0.08);
+    osc.frequency.exponentialRampToValueAtTime(340, now + dur);
+
+    oscSub.frequency.setValueAtTime(122, now);
+    oscSub.frequency.exponentialRampToValueAtTime(262, now + 0.08);
+    oscSub.frequency.exponentialRampToValueAtTime(170, now + dur);
+
+    // Harsh vocal fry jitter
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.type = 'sawtooth';
+    lfo.frequency.value = 42;
+    lfoGain.gain.value = 46;
+    lfo.connect(lfoGain);
+    lfoGain.connect(osc.frequency);
+
+    // Aggressive throat formant filters
+    const f1 = ctx.createBiquadFilter();
+    f1.type = 'bandpass';
+    f1.frequency.setValueAtTime(860, now);
+    f1.frequency.linearRampToValueAtTime(1080, now + 0.12);
+    f1.Q.value = 2.6;
+
+    const f2 = ctx.createBiquadFilter();
+    f2.type = 'bandpass';
+    f2.frequency.setValueAtTime(1920, now);
+    f2.Q.value = 3.2;
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.28, now + 0.03);
+    gain.gain.setValueAtTime(0.22, now + dur * 0.45);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    osc.connect(f1);
+    oscSub.connect(f1);
+    osc.connect(f2);
+    f1.connect(gain);
+    f2.connect(gain);
+    gain.connect(this.masterGain);
+
+    osc.start(now);
+    oscSub.start(now);
+    lfo.start(now);
+    osc.stop(now + dur + 0.02);
+    oscSub.stop(now + dur + 0.02);
+    lfo.stop(now + dur + 0.02);
+  }
+
+  public speakCountdownNumber(seconds: number) {
+    if (this.muted || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if (typeof SpeechSynthesisUtterance === 'undefined') return;
+
+    try {
+      if (window.speechSynthesis.speaking) {
+        window.speechSynthesis.cancel();
+      }
+      this.lastTtsAt = performance.now();
+
+      const utter = new SpeechSynthesisUtterance(String(seconds));
+      utter.volume = 0.95;
+      utter.rate = 1.25;
+      utter.pitch = seconds <= 1 ? 1.2 : 1.05;
       window.speechSynthesis.speak(utter);
     } catch {
       // Gracefully ignore if browser blocks TTS before gesture
@@ -592,54 +797,154 @@ class SoundEngine {
     });
   }
 
-  private lastGatlingAt = 0;
+  private lastPlayerShotAt = 0;
+  private lastDistantShotAt = 0;
+  private lastKeyDeathAt = 0;
 
   public playGatlingShot(distant = false) {
     const nowMs = performance.now();
-    const minGap = distant ? 150 : 65;
-    if (nowMs - this.lastGatlingAt < minGap) return;
-    this.lastGatlingAt = nowMs;
+    if (distant) {
+      if (nowMs - this.lastDistantShotAt < 180) return;
+      this.lastDistantShotAt = nowMs;
+    } else {
+      if (nowMs - this.lastPlayerShotAt < 45) return;
+      this.lastPlayerShotAt = nowMs;
+    }
 
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return;
     const now = ctx.currentTime;
 
-    const vol = distant ? 0.09 : 0.24;
+    if (this.gunShotBuffer) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.gunShotBuffer;
+      src.playbackRate.value = distant
+        ? 0.94 + Math.random() * 0.08
+        : 0.97 + Math.random() * 0.07;
 
-    // Punchy mechanical breech thump
+      const gain = ctx.createGain();
+      const peakGain = distant ? 0.16 : 0.62;
+      const playDur = distant ? 0.65 : 1.05;
+      gain.gain.setValueAtTime(peakGain, now);
+      gain.gain.setValueAtTime(peakGain * 0.85, now + 0.12);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + playDur);
+
+      src.connect(gain);
+      gain.connect(this.masterGain);
+      const startOffset = Math.min(0.085, Math.max(0, this.gunShotBuffer.duration - 0.2));
+      src.start(now, startOffset, playDur + 0.05);
+      return;
+    }
+
+    const vol = distant ? 0.085 : 0.34;
+
+    // 1. Heavy cannon breech thump
     const thump = ctx.createOscillator();
     const thumpGain = ctx.createGain();
     thump.type = 'sawtooth';
-    thump.frequency.setValueAtTime(distant ? 140 : 185 + Math.random() * 25, now);
-    thump.frequency.exponentialRampToValueAtTime(48, now + 0.065);
+    thump.frequency.setValueAtTime(distant ? 145 : 220 + Math.random() * 32, now);
+    thump.frequency.exponentialRampToValueAtTime(46, now + 0.075);
     thumpGain.gain.setValueAtTime(vol, now);
-    thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
     thump.connect(thumpGain);
     thumpGain.connect(this.masterGain);
     thump.start(now);
-    thump.stop(now + 0.08);
+    thump.stop(now + 0.09);
 
-    // Sharp gunpowder crack noise burst
-    const len = Math.floor(ctx.sampleRate * 0.055);
+    // 2. Crisp gunfire noise crack
+    const len = Math.floor(ctx.sampleRate * 0.065);
     const buf = ctx.createBuffer(1, len, ctx.sampleRate);
     const ch = buf.getChannelData(0);
     for (let i = 0; i < len; i++) {
-      ch[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      ch[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.3);
     }
     const noise = ctx.createBufferSource();
     noise.buffer = buf;
     const filter = ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.value = distant ? 1100 : 1900;
-    filter.Q.value = 1.2;
+    filter.frequency.value = distant ? 1150 : 1750;
+    filter.Q.value = 0.95;
     const nGain = ctx.createGain();
-    nGain.gain.setValueAtTime(vol * 0.85, now);
-    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+    nGain.gain.setValueAtTime(vol * 1.05, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
     noise.connect(filter);
     filter.connect(nGain);
     nGain.connect(this.masterGain);
     noise.start(now);
-    noise.stop(now + 0.06);
+    noise.stop(now + 0.07);
+
+    // 3. Rotary barrel / brass casing zing for player shots
+    if (!distant) {
+      const zing = ctx.createOscillator();
+      const zingGain = ctx.createGain();
+      zing.type = 'triangle';
+      zing.frequency.setValueAtTime(980 + Math.random() * 240, now);
+      zing.frequency.exponentialRampToValueAtTime(340, now + 0.045);
+      zingGain.gain.setValueAtTime(0.11, now);
+      zingGain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+      zing.connect(zingGain);
+      zingGain.connect(this.masterGain);
+      zing.start(now);
+      zing.stop(now + 0.055);
+    }
+  }
+
+  public playKeyDeath() {
+    const nowMs = performance.now();
+    if (nowMs - this.lastKeyDeathAt < 90) return;
+    this.lastKeyDeathAt = nowMs;
+
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+
+    // Metallic brass key-body collapse + descending alien screech
+    const screech = ctx.createOscillator();
+    const screechGain = ctx.createGain();
+    screech.type = 'sawtooth';
+    screech.frequency.setValueAtTime(620 + Math.random() * 140, now);
+    screech.frequency.exponentialRampToValueAtTime(75, now + 0.38);
+    screechGain.gain.setValueAtTime(0.24, now);
+    screechGain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+    screech.connect(screechGain);
+    screechGain.connect(this.masterGain);
+    screech.start(now);
+    screech.stop(now + 0.42);
+
+    // Heavy floor slam clank at impact
+    const clank = ctx.createOscillator();
+    const clankGain = ctx.createGain();
+    clank.type = 'triangle';
+    clank.frequency.setValueAtTime(175, now + 0.22);
+    clank.frequency.exponentialRampToValueAtTime(38, now + 0.5);
+    clankGain.gain.setValueAtTime(0.001, now);
+    clankGain.gain.setValueAtTime(0.26, now + 0.22);
+    clankGain.gain.exponentialRampToValueAtTime(0.001, now + 0.52);
+    clank.connect(clankGain);
+    clankGain.connect(this.masterGain);
+    clank.start(now + 0.22);
+    clank.stop(now + 0.54);
+  }
+
+  public playChatPing(incoming = false) {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(incoming ? 880 : 660, now);
+    osc.frequency.setValueAtTime(incoming ? 1120 : 940, now + 0.045);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.11, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.14);
   }
 }
 

@@ -36,7 +36,23 @@ export interface InteractPrompt {
   progress: number; // 0 to 1
 }
 
-export type DialogueKind = 'PEACEFUL' | 'CHASE' | 'KILL' | 'POSSESS' | 'CAM' | 'SYSTEM';
+export type DialogueKind =
+  | 'PLAYER'
+  | 'PEACEFUL'
+  | 'CHASE'
+  | 'KILL'
+  | 'POSSESS'
+  | 'CAM'
+  | 'SYSTEM';
+
+export interface ChatMessage {
+  id: number;
+  speaker: string;
+  message: string;
+  kind: DialogueKind;
+  room: string;
+  timeLabel: string;
+}
 
 export type GrabberKind = 'KEY_ALIEN' | 'POSSESSED';
 
@@ -57,9 +73,12 @@ export interface HudSnapshot {
   objectiveTitle: string;
   objectiveDetail: string;
   currentRoom: string;
+  playerHealth: number; // 0 to 100
+  playerMaxHealth: number;
   stamina: number; // 0 to 100
   pulseCooldown: number; // seconds remaining, 0 = ready
   pulseMaxCooldown: number;
+  preAttackSeconds: number; // 60s peaceful window before Key Aliens attack
   countdownSeconds: number; // 30s launch timer
   transitProgress: number; // 0 to 1
   teleportProgress: number; // 0 to 1
@@ -90,6 +109,7 @@ export interface HudSnapshot {
     kind: DialogueKind;
     id: number;
   } | null;
+  chatMessages: ChatMessage[];
   recentDeceased: DeceasedPhotoData | null;
   playerDeceased: DeceasedPhotoData | null;
   dangerProximity: number; // 0 to 1

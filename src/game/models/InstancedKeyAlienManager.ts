@@ -9,6 +9,7 @@ const _eyePos = new THREE.Vector3();
 const _localOffset = new THREE.Vector3();
 const _rootQuat = new THREE.Quaternion();
 const _headQuat = new THREE.Quaternion();
+const _bodyQuat = new THREE.Quaternion();
 const _partQuat = new THREE.Quaternion();
 const _worldQuat = new THREE.Quaternion();
 const _eyeQuat = new THREE.Quaternion();
@@ -20,10 +21,18 @@ const _axisX = new THREE.Vector3(1, 0, 0);
 const RIB_NORMAL = new THREE.Color(0xdc2626);
 const RIB_CHANT = new THREE.Color(0xff2a2a);
 const RIB_STUNNED = new THREE.Color(0x38bdf8);
+const RIB_HIT = new THREE.Color(0xfef08a);
+const RIB_DEAD = new THREE.Color(0x1e293b);
 
 const EYE_NORMAL = new THREE.Color(0xffffff);
 const EYE_STUNNED = new THREE.Color(0x7dd3fc);
 const EYE_CHANT = new THREE.Color(0xffb4a2);
+const EYE_DEAD = new THREE.Color(0x334155);
+
+const HP_KEY_FULL = new THREE.Color(0xef4444);
+const HP_KEY_LOW = new THREE.Color(0xf59e0b);
+const HP_KEY_STUNNED = new THREE.Color(0x38bdf8);
+const HP_KEY_HIT = new THREE.Color(0xfef08a);
 
 function createKeyBladeShape(length: number, width: number, teethCount: number): THREE.Shape {
   const s = new THREE.Shape();
@@ -106,6 +115,8 @@ export class InstancedKeyAlienManager {
   private headIronMesh: THREE.InstancedMesh;
   private eyeMesh: THREE.InstancedMesh;
   private acousticRingMesh: THREE.InstancedMesh;
+  private hpBgMesh: THREE.InstancedMesh;
+  private hpFillMesh: THREE.InstancedMesh;
 
   private allMeshes: THREE.InstancedMesh[] = [];
 
@@ -262,6 +273,20 @@ export class InstancedKeyAlienManager {
     const ringGeo = new THREE.RingGeometry(0.35, 0.48, 24);
     this.acousticRingMesh = new THREE.InstancedMesh(ringGeo, ringMat, count);
 
+    // 10. Floating Billboard Health Bar (Bg + Fill)
+    const hpBgMat = new THREE.MeshBasicMaterial({
+      color: 0x090d16,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.85,
+    });
+    const hpFillMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+    });
+    this.hpBgMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.86, 0.09), hpBgMat, count);
+    this.hpFillMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.8, 0.056), hpFillMat, count);
+
     this.allMeshes = [
       this.shadowMesh,
       this.torsoBrassMesh,
@@ -277,18 +302,25 @@ export class InstancedKeyAlienManager {
       this.headIronMesh,
       this.eyeMesh,
       this.acousticRingMesh,
+      this.hpBgMesh,
+      this.hpFillMesh,
     ];
 
     this.allMeshes.forEach((m) => {
       m.frustumCulled = false;
       m.castShadow = false;
-      m.receiveShadow = m !== this.shadowMesh && m !== this.acousticRingMesh;
+      m.receiveShadow =
+        m !== this.shadowMesh &&
+        m !== this.acousticRingMesh &&
+        m !== this.hpBgMesh &&
+        m !== this.hpFillMesh;
       this.group.add(m);
     });
 
     for (let i = 0; i < count; i++) {
       this.bioRibsMesh.setColorAt(i, RIB_NORMAL);
       this.eyeMesh.setColorAt(i, EYE_NORMAL);
+      this.hpFillMesh.setColorAt(i, HP_KEY_FULL);
       this.setHidden(i);
     }
     this.commitMatrices();
@@ -315,7 +347,11 @@ export class InstancedKeyAlienManager {
     stunned: boolean,
     chanting: boolean,
     stabbingProgress: number | null,
-    hidden = false
+    hidden = false,
+    deathProgress: number | null = null,
+    hitFlash = false,
+    hpRatio = 1,
+    cameraYaw = 0
   ) {
     if (hidden) {
       this.setHidden(index);
@@ -325,95 +361,149 @@ export class InstancedKeyAlienManager {
     _rootQuat.setFromAxisAngle(_up, yaw);
     _scale.set(1, 1, 1);
 
-    // Contact shadow on floor
-    _pos.set(worldPos.x, 0.02, worldPos.z);
-    _euler.set(-Math.PI / 2, yaw, 0, 'YXZ');
-    _partQuat.setFromEuler(_euler);
-    _mat4.compose(_pos, _partQuat, _scale);
-    this.shadowMesh.setMatrixAt(index, _mat4);
+    const isDead = deathProgress !== null;
+    let bodyY = 0;
+    let bodyPitchX = 0;
+    let leftLegRotX = 0;
+    let rightLegRotX = 0;
+    let leftArmRotX = 0;
+    let rightArmRotX = 0;
+    let leftArmRotZ = 0;
+    let rightArmRotZ = 0;
+    let headRotZ = 0;
 
-    // Animation parameters
-    const strideFreq = stunned ? 1.5 : 4.5 + speed * 1.4;
-    const strideAmp = stunned ? 0.08 : Math.min(0.65, speed * 0.18);
+    if (isDead) {
+      const p = Math.min(1, Math.max(0, deathProgress));
+      // Accelerating backward topple onto the floor, then metallic bounce & settle
+      const fallT = Math.min(1, p / 0.58);
+      const fallEase = fallT * fallT;
+      const bounce =
+        p > 0.58 && p < 0.86 ? Math.sin(((p - 0.58) / 0.28) * Math.PI) * 0.14 : 0;
 
-    const leftLegRotX = Math.sin(time * strideFreq) * strideAmp;
-    const rightLegRotX = -Math.sin(time * strideFreq) * strideAmp;
+      bodyPitchX = -fallEase * (Math.PI / 2 - 0.04) + bounce;
+      bodyY = fallEase * 0.17 + bounce * 0.45;
 
-    let leftArmRotX = -0.65 + Math.cos(time * strideFreq) * (strideAmp * 0.6);
-    let rightArmRotX = -0.65 - Math.cos(time * strideFreq) * (strideAmp * 0.6);
-    if (stabbingProgress !== null) {
-      leftArmRotX = -1.35;
-      rightArmRotX =
-        stabbingProgress < 0.4
-          ? THREE.MathUtils.lerp(-2.5, -1.2, stabbingProgress / 0.4)
-          : THREE.MathUtils.lerp(-1.2, -0.7, (stabbingProgress - 0.4) / 0.6);
+      // Legs kick violently during fall, then relax flat
+      const flailFade = 1 - Math.min(1, Math.max(0, (p - 0.55) / 0.35));
+      leftLegRotX = Math.sin(p * 18) * 0.45 * flailFade + 0.14 * fallEase;
+      rightLegRotX = -Math.sin(p * 18) * 0.45 * flailFade - 0.08 * fallEase;
+
+      // Key-claw arms fling upward & splay wide outward as it crashes back
+      const armFling = Math.sin(Math.min(1, p / 0.45) * Math.PI);
+      leftArmRotX = THREE.MathUtils.lerp(-0.6, -2.2, armFling) + 0.35 * fallEase;
+      rightArmRotX = THREE.MathUtils.lerp(-0.6, -1.9, armFling) + 0.25 * fallEase;
+      leftArmRotZ = 0.52 * fallEase;
+      rightArmRotZ = -0.52 * fallEase;
+      headRotZ = 0.42 * fallEase + Math.sin(p * 24) * 0.18 * flailFade;
+
+      // Elongate shadow slightly along fallen body
+      _localOffset.set(0, 0, -0.75 * fallEase).applyQuaternion(_rootQuat);
+      _pos.set(worldPos.x + _localOffset.x, 0.02, worldPos.z + _localOffset.z);
+      _euler.set(-Math.PI / 2, yaw, 0, 'YXZ');
+      _partQuat.setFromEuler(_euler);
+      _scale.set(1.15, 1.45 * fallEase + (1 - fallEase), 1);
+      _mat4.compose(_pos, _partQuat, _scale);
+      this.shadowMesh.setMatrixAt(index, _mat4);
+      _scale.set(1, 1, 1);
+    } else {
+      // Contact shadow on floor
+      _pos.set(worldPos.x, 0.02, worldPos.z);
+      _euler.set(-Math.PI / 2, yaw, 0, 'YXZ');
+      _partQuat.setFromEuler(_euler);
+      _mat4.compose(_pos, _partQuat, _scale);
+      this.shadowMesh.setMatrixAt(index, _mat4);
+
+      const strideFreq = stunned ? 1.5 : 4.5 + speed * 1.4;
+      const strideAmp = stunned ? 0.08 : Math.min(0.65, speed * 0.18);
+
+      leftLegRotX = Math.sin(time * strideFreq) * strideAmp;
+      rightLegRotX = -Math.sin(time * strideFreq) * strideAmp;
+
+      leftArmRotX = -0.65 + Math.cos(time * strideFreq) * (strideAmp * 0.6);
+      rightArmRotX = -0.65 - Math.cos(time * strideFreq) * (strideAmp * 0.6);
+      if (stabbingProgress !== null) {
+        leftArmRotX = -1.35;
+        rightArmRotX =
+          stabbingProgress < 0.4
+            ? THREE.MathUtils.lerp(-2.5, -1.2, stabbingProgress / 0.4)
+            : THREE.MathUtils.lerp(-1.2, -0.7, (stabbingProgress - 0.4) / 0.6);
+      }
+
+      bodyY = Math.abs(Math.sin(time * strideFreq)) * 0.05;
+      headRotZ =
+        (stunned ? Math.sin(time * 18) * 0.25 : Math.sin(time * 2.1) * 0.14) +
+        (hitFlash ? 0.24 : 0);
     }
-
-    const bodyY = Math.abs(Math.sin(time * strideFreq)) * 0.05;
-    const headRotZ = stunned
-      ? Math.sin(time * 18) * 0.25
-      : Math.sin(time * 2.1) * 0.14;
 
     // Body group transform (torso, iron frame, ribs)
     _bodyPos.set(worldPos.x, worldPos.y + bodyY, worldPos.z);
-    _mat4.compose(_bodyPos, _rootQuat, _scale);
+    _partQuat.setFromAxisAngle(_axisX, bodyPitchX);
+    _bodyQuat.copy(_rootQuat).multiply(_partQuat);
+    _mat4.compose(_bodyPos, _bodyQuat, _scale);
     this.torsoBrassMesh.setMatrixAt(index, _mat4);
     this.torsoIronMesh.setMatrixAt(index, _mat4);
     this.bioRibsMesh.setMatrixAt(index, _mat4);
 
     // Left Leg (-0.22, 0.92, 0)
-    _localOffset.set(-0.22, 0.92, 0).applyQuaternion(_rootQuat);
+    _localOffset.set(-0.22, 0.92, 0).applyQuaternion(_bodyQuat);
     _pos.copy(_bodyPos).add(_localOffset);
     _partQuat.setFromAxisAngle(_axisX, leftLegRotX);
-    _worldQuat.copy(_rootQuat).multiply(_partQuat);
+    _worldQuat.copy(_bodyQuat).multiply(_partQuat);
     _mat4.compose(_pos, _worldQuat, _scale);
     this.leftLegBrassMesh.setMatrixAt(index, _mat4);
     this.leftLegIronMesh.setMatrixAt(index, _mat4);
 
     // Right Leg (+0.22, 0.92, 0)
-    _localOffset.set(0.22, 0.92, 0).applyQuaternion(_rootQuat);
+    _localOffset.set(0.22, 0.92, 0).applyQuaternion(_bodyQuat);
     _pos.copy(_bodyPos).add(_localOffset);
     _partQuat.setFromAxisAngle(_axisX, rightLegRotX);
-    _worldQuat.copy(_rootQuat).multiply(_partQuat);
+    _worldQuat.copy(_bodyQuat).multiply(_partQuat);
     _mat4.compose(_pos, _worldQuat, _scale);
     this.rightLegBrassMesh.setMatrixAt(index, _mat4);
     this.rightLegIronMesh.setMatrixAt(index, _mat4);
 
     // Left Arm (-0.38, 1.60, 0)
-    _localOffset.set(-0.38, 1.6, 0).applyQuaternion(_rootQuat);
+    _localOffset.set(-0.38, 1.6, 0).applyQuaternion(_bodyQuat);
     _pos.copy(_bodyPos).add(_localOffset);
-    _partQuat.setFromAxisAngle(_axisX, leftArmRotX);
-    _worldQuat.copy(_rootQuat).multiply(_partQuat);
+    _euler.set(leftArmRotX, 0, leftArmRotZ, 'YXZ');
+    _partQuat.setFromEuler(_euler);
+    _worldQuat.copy(_bodyQuat).multiply(_partQuat);
     _mat4.compose(_pos, _worldQuat, _scale);
     this.leftArmMesh.setMatrixAt(index, _mat4);
 
     // Right Arm (+0.38, 1.60, 0)
-    _localOffset.set(0.38, 1.6, 0).applyQuaternion(_rootQuat);
+    _localOffset.set(0.38, 1.6, 0).applyQuaternion(_bodyQuat);
     _pos.copy(_bodyPos).add(_localOffset);
-    _partQuat.setFromAxisAngle(_axisX, rightArmRotX);
-    _worldQuat.copy(_rootQuat).multiply(_partQuat);
+    _euler.set(rightArmRotX, 0, rightArmRotZ, 'YXZ');
+    _partQuat.setFromEuler(_euler);
+    _worldQuat.copy(_bodyQuat).multiply(_partQuat);
     _mat4.compose(_pos, _worldQuat, _scale);
     this.rightArmMesh.setMatrixAt(index, _mat4);
 
     // Head (0, 1.72, 0) with eerie tilt
-    _headPos.set(_bodyPos.x, _bodyPos.y + 1.72, _bodyPos.z);
+    _localOffset.set(0, 1.72, 0).applyQuaternion(_bodyQuat);
+    _headPos.copy(_bodyPos).add(_localOffset);
     _euler.set(0, 0, headRotZ);
     _partQuat.setFromEuler(_euler);
-    _headQuat.copy(_rootQuat).multiply(_partQuat);
+    _headQuat.copy(_bodyQuat).multiply(_partQuat);
     _mat4.compose(_headPos, _headQuat, _scale);
     this.headBrassMesh.setMatrixAt(index, _mat4);
     this.headIronMesh.setMatrixAt(index, _mat4);
 
-    // Giant Eye inside Bow looking directly at target
+    // Giant Eye inside Bow (tracks player when alive; stares lifelessly upward when dead)
     _localOffset.set(0, 0.42, 0.02).applyQuaternion(_headQuat);
     _eyePos.copy(_headPos).add(_localOffset);
-    _mat4.lookAt(lookTarget, _eyePos, _up);
-    _eyeQuat.setFromRotationMatrix(_mat4);
-    _mat4.compose(_eyePos, _eyeQuat, _scale);
+    if (isDead) {
+      _mat4.compose(_eyePos, _headQuat, _scale);
+    } else {
+      _mat4.lookAt(lookTarget, _eyePos, _up);
+      _eyeQuat.setFromRotationMatrix(_mat4);
+      _mat4.compose(_eyePos, _eyeQuat, _scale);
+    }
     this.eyeMesh.setMatrixAt(index, _mat4);
 
-    // Acoustic Chant Ring
-    if (chanting) {
+    // Acoustic Chant Ring (only when alive & chanting)
+    if (chanting && !isDead) {
       const ringPhase = (time * 1.6) % 1;
       const ringScale = 1 + ringPhase * 9;
       _pos.set(worldPos.x, 1.2, worldPos.z);
@@ -429,15 +519,64 @@ export class InstancedKeyAlienManager {
     }
     this.acousticRingMesh.setMatrixAt(index, _mat4);
 
-    // Visual state colors (stunned blue vs chanting crimson vs normal)
+    // Visual state colors (hit flash -> dead -> stunned -> chanting -> normal)
     this.bioRibsMesh.setColorAt(
       index,
-      stunned ? RIB_STUNNED : chanting ? RIB_CHANT : RIB_NORMAL
+      hitFlash
+        ? RIB_HIT
+        : isDead
+          ? RIB_DEAD
+          : stunned
+            ? RIB_STUNNED
+            : chanting
+              ? RIB_CHANT
+              : RIB_NORMAL
     );
     this.eyeMesh.setColorAt(
       index,
-      stunned ? EYE_STUNNED : chanting ? EYE_CHANT : EYE_NORMAL
+      isDead ? EYE_DEAD : stunned ? EYE_STUNNED : chanting ? EYE_CHANT : EYE_NORMAL
     );
+
+    // Floating Billboard Health Bar (hidden when dead)
+    if (isDead) {
+      _pos.set(worldPos.x, -50, worldPos.z);
+      _partQuat.identity();
+      _scale.set(0.0001, 0.0001, 0.0001);
+      _mat4.compose(_pos, _partQuat, _scale);
+      this.hpBgMesh.setMatrixAt(index, _mat4);
+      this.hpFillMesh.setMatrixAt(index, _mat4);
+    } else {
+      const clampedHp = Math.max(0, Math.min(1, hpRatio));
+      const barY = worldPos.y + 2.95;
+      _partQuat.setFromAxisAngle(_up, cameraYaw);
+      _scale.set(1, 1, 1);
+      _pos.set(worldPos.x, barY, worldPos.z);
+      _mat4.compose(_pos, _partQuat, _scale);
+      this.hpBgMesh.setMatrixAt(index, _mat4);
+
+      const cosCam = Math.cos(cameraYaw);
+      const sinCam = Math.sin(cameraYaw);
+      const leftShift = -(1 - clampedHp) * 0.4;
+      _pos.set(
+        worldPos.x + cosCam * leftShift + sinCam * 0.012,
+        barY,
+        worldPos.z - sinCam * leftShift + cosCam * 0.012
+      );
+      _scale.set(Math.max(0.001, clampedHp), 1, 1);
+      _mat4.compose(_pos, _partQuat, _scale);
+      this.hpFillMesh.setMatrixAt(index, _mat4);
+
+      this.hpFillMesh.setColorAt(
+        index,
+        hitFlash
+          ? HP_KEY_HIT
+          : stunned
+            ? HP_KEY_STUNNED
+            : clampedHp <= 0.35
+              ? HP_KEY_LOW
+              : HP_KEY_FULL
+      );
+    }
   }
 
   public commitMatrices() {
@@ -446,6 +585,7 @@ export class InstancedKeyAlienManager {
     }
     if (this.bioRibsMesh.instanceColor) this.bioRibsMesh.instanceColor.needsUpdate = true;
     if (this.eyeMesh.instanceColor) this.eyeMesh.instanceColor.needsUpdate = true;
+    if (this.hpFillMesh.instanceColor) this.hpFillMesh.instanceColor.needsUpdate = true;
   }
 
   public dispose() {

@@ -10,9 +10,12 @@ const INITIAL_HUD: HudSnapshot = {
   objectiveTitle: 'Nabrany 2-78 Incident',
   objectiveDetail: '',
   currentRoom: 'Orbital Boarding Dock',
+  playerHealth: 100,
+  playerMaxHealth: 100,
   stamina: 100,
   pulseCooldown: 0,
   pulseMaxCooldown: 7.5,
+  preAttackSeconds: 60,
   countdownSeconds: 30,
   transitProgress: 0,
   teleportProgress: 0,
@@ -38,6 +41,7 @@ const INITIAL_HUD: HudSnapshot = {
   gatlingMaxAmmo: 200,
   gatlingReloading: false,
   transmissionAlert: null,
+  chatMessages: [],
   recentDeceased: null,
   playerDeceased: null,
   dangerProximity: 0,
@@ -118,6 +122,14 @@ export default function App() {
     engineRef.current?.reloadGatling();
   }, []);
 
+  const handleSendChat = useCallback((message: string) => {
+    engineRef.current?.sendPlayerChat(message);
+  }, []);
+
+  const handleSetChatActive = useCallback((active: boolean) => {
+    engineRef.current?.setChatActive(active);
+  }, []);
+
   return (
     <div
       className="relative h-screen w-screen overflow-hidden bg-[#06080d]"
@@ -151,6 +163,8 @@ export default function App() {
         onAttemptEscape={handleAttemptEscape}
         onFireGatling={handleFireGatling}
         onReloadGatling={handleReloadGatling}
+        onSendChat={handleSendChat}
+        onSetChatActive={handleSetChatActive}
       />
 
       <TitleAndEndScreens

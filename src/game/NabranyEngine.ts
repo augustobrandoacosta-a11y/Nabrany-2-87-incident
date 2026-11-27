@@ -4,10 +4,12 @@ import { createKeyAlienModel, KeyAlienRig } from './models/KeyAlienModel';
 import { InstancedCrewManager } from './models/InstancedCrewManager';
 import { InstancedKeyAlienManager } from './models/InstancedKeyAlienManager';
 import { createGatlingGunModel, GatlingGunRig } from './models/CrewAndShipModels';
+import { ChatBubblePool, BubbleVariant } from './models/ChatBubblePool';
 import { buildGameWorld, ShipWaypoint, WallAABB, WorldRefs } from './world/shipLayout';
 import { createContactShadowTexture, createKeyEyeTexture } from './world/textures';
 import { soundEngine } from './audio/soundEngine';
 import {
+  ChatMessage,
   ControlMode,
   CrewStatus,
   DeceasedPhotoData,
@@ -41,6 +43,9 @@ interface KeyAlienActor {
   stunTimer: number;
   chantTimer: number;
   stabTimer: number;
+  dead: boolean;
+  deathAnim: number;
+  hitFlashTimer: number;
   phaseOffset: number;
   targetWaypointId: string;
   repathTimer: number;
@@ -112,6 +117,8 @@ interface CrewActor {
   hasGatling: boolean;
   armoryProgress: number;
   gatlingCooldown: number;
+  hp: number;
+  maxHp: number;
 }
 
 export class NabranyEngine {
@@ -136,6 +143,10 @@ export class NabranyEngine {
   private playerPos = new THREE.Vector3(0, 1.7, 73);
   private yaw = 0; // 0 = facing -Z
   private pitch = 0;
+  private playerHealth = 100;
+  private readonly playerMaxHealth = 100;
+  private playerDamageCooldown = 0;
+  private playerOutOfCombatTimer = 0;
   private stamina = 100;
   private pulseCooldown = 0;
   private readonly pulseMaxCooldown = 7.5;
@@ -143,12 +154,28 @@ export class NabranyEngine {
   private teleportTimer = 0;
   private transitTimer = 0;
   private cameraRevealTimer = 0;
+  private preAttackSeconds = 60.0;
   private countdownSeconds = 30.0;
   private lastCountdownBeep = 31;
+  private t5AudioStarted = false;
   private possessionIntervalTimer = 8.0;
   private transmissionAlert: HudSnapshot['transmissionAlert'] = null;
   private transmissionClearTimer = 0;
   private transmissionCounter = 0;
+  private chatMessages: ChatMessage[] = [];
+  private chatCounter = 0;
+  private chatActive = false;
+  private chatBubbles!: ChatBubblePool;
+  private pendingChatReplies: Array<{
+    delay: number;
+    speaker: string;
+    message: string;
+    kind: DialogueKind;
+    room: string;
+    bubblePos?: THREE.Vector3;
+    bubbleHeight?: number;
+    bubbleVariant?: BubbleVariant;
+  }> = [];
   private recentDeceased: DeceasedPhotoData | null = null;
   private recentDeceasedTimeoutId: number | null = null;
   private deceasedPhotoCooldown = 0;
@@ -347,6 +374,7 @@ export class NabranyEngine {
       this.nearestKeyLights.push(kl);
     }
     this.initCrew();
+    this.chatBubbles = new ChatBubblePool(this.scene, 8);
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -362,6 +390,13 @@ export class NabranyEngine {
     };
 
     this.handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        this.chatActive ||
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
       this.keys[e.code] = true;
       if (e.code === 'Escape' && this.phase === 'GRABBED') {
         e.preventDefault();
@@ -407,11 +442,12 @@ export class NabranyEngine {
 
     this.handleMouseDown = (e: MouseEvent) => {
       if (this.phase === 'TITLE' || this.phase === 'DEAD' || this.phase === 'VICTORY') return;
+      if (this.chatActive) return;
       if (e.button === 2) {
         this.triggerSonicPulse();
         return;
       }
-      if (e.target === this.renderer.domElement) {
+      if (e.target === this.renderer.domElement || this.pointerLocked) {
         if (this.playerHasGatling && this.controlMode === 'COMPUTER' && e.button === 0) {
           this.isFiringGatling = true;
         }
@@ -507,9 +543,11 @@ export class NabranyEngine {
         hasGatling: false,
         armoryProgress: 0,
         gatlingCooldown: 0,
+        hp: 100,
+        maxHp: 100,
       });
 
-      this.instancedCrew.updateInstance(i, pos, yaw, 0, 0, false, 'ALIVE', false);
+      this.instancedCrew.updateInstance(i, pos, yaw, 0, 0, false, 'ALIVE', false, 1, this.yaw);
     }
     this.instancedCrew.commitMatrices();
   }
@@ -558,6 +596,9 @@ export class NabranyEngine {
         stunTimer: 0,
         chantTimer: 0,
         stabTimer: 0,
+        dead: false,
+        deathAnim: 0,
+        hitFlashTimer: 0,
         phaseOffset: (i * 0.73) % (Math.PI * 2),
         targetWaypointId: anchor.wp,
         repathTimer: (i % 10) * 0.04,
@@ -573,7 +614,11 @@ export class NabranyEngine {
         false,
         false,
         null,
-        false
+        false,
+        null,
+        false,
+        1,
+        this.yaw
       );
     }
     this.instancedKeys.commitMatrices();
@@ -586,14 +631,20 @@ export class NabranyEngine {
     this.playerPos.set(0, 1.7, 73);
     this.yaw = 0;
     this.pitch = 0;
+    this.playerHealth = this.playerMaxHealth;
+    this.playerDamageCooldown = 0;
+    this.playerOutOfCombatTimer = 0;
     this.stamina = 100;
     this.pulseCooldown = 0;
     this.screenShake = 0;
     this.teleportTimer = 0;
     this.transitTimer = 0;
     this.cameraRevealTimer = 0;
+    this.preAttackSeconds = 60.0;
     this.countdownSeconds = 30.0;
     this.lastCountdownBeep = 31;
+    this.t5AudioStarted = false;
+    soundEngine.stopT5Countdown();
     this.possessionIntervalTimer = 9.0;
     this.possessionAlertCooldown = 0;
     this.chaseDialogueCooldown = 0;
@@ -626,6 +677,10 @@ export class NabranyEngine {
       b.line.visible = false;
     });
     this.transmissionAlert = null;
+    this.chatMessages = [];
+    this.pendingChatReplies = [];
+    this.chatActive = false;
+    this.chatBubbles.clearAll();
     if (this.recentDeceasedTimeoutId !== null) {
       clearTimeout(this.recentDeceasedTimeoutId);
       this.recentDeceasedTimeoutId = null;
@@ -709,17 +764,205 @@ export class NabranyEngine {
     this.pitch = THREE.MathUtils.clamp(this.pitch - dy * 0.0052, -1.15, 1.15);
   }
 
+  public setChatActive(active: boolean) {
+    this.chatActive = active;
+    if (active) {
+      this.keys = {};
+      this.isFiringGatling = false;
+      this.draggingLook = false;
+      if (document.pointerLockElement) {
+        document.exitPointerLock();
+      }
+    }
+  }
+
+  public sendPlayerChat(rawText: string) {
+    if (this.phase === 'TITLE' || this.phase === 'DEAD' || this.phase === 'VICTORY') return;
+    const text = rawText.trim().slice(0, 140);
+    if (!text) return;
+
+    const playerRoom = this.world.getRoomName(this.playerPos);
+    this.pushChatMessage('Commander', text, 'PLAYER', playerRoom);
+    soundEngine.playChatPing(false);
+
+    // Build contextual crew / Ship AI response based on message and live world state
+    const lower = text.toLowerCase();
+    const aliveCrew = this.crewActors.filter((c) => c.status === 'ALIVE');
+    const armedCrew = aliveCrew.filter((c) => c.hasGatling);
+    const possessedCrew = this.crewActors.filter((c) => c.status === 'POSSESSED');
+    const activeKeys = this.keyAliens.filter((k) => !k.dead);
+    const activeThreat =
+      this.phase === 'SETUP_ESCAPE_PODS' || this.phase === 'LAUNCH_COUNTDOWN';
+
+    let replySpeaker = 'Ship AI';
+    let replyMessage = `Copy, Commander — ${aliveCrew.length} crew alive across the Nabrany 2-78.`;
+    let replyKind: DialogueKind = 'SYSTEM';
+    let replyRoom = playerRoom;
+    let bubblePos: THREE.Vector3 | undefined;
+    let bubbleHeight = 2.55;
+    let bubbleVariant: BubbleVariant = 'CREW';
+
+    if (/(key|monster|alien|where|scan|radar|threat|enemy|enemies)/i.test(lower)) {
+      const spotter = aliveCrew[0];
+      replySpeaker = spotter ? spotter.name : 'Ship AI';
+      replyRoom = 'Camera Room';
+      bubblePos = spotter?.pos;
+      if (!activeThreat && activeKeys.length === 0) {
+        const secs = Math.max(0, Math.ceil(this.preAttackSeconds));
+        replyMessage =
+          secs > 0
+            ? `All corridors clear on sensors so far — ${secs}s until arrival breach. Prep in the Armory!`
+            : 'All corridors clear on sensors so far, Commander. Check CAM-04 when ready.';
+        replyKind = 'PEACEFUL';
+      } else if (activeKeys.length === 0) {
+        replyMessage = 'All 68 Key Aliens neutralized! Watch for any remaining possessed crew.';
+        replyKind = 'CAM';
+      } else {
+        let nearest = activeKeys[0];
+        let bestD = Infinity;
+        for (let i = 0; i < activeKeys.length; i++) {
+          const d = activeKeys[i].pos.distanceToSquared(this.playerPos);
+          if (d < bestD) {
+            bestD = d;
+            nearest = activeKeys[i];
+          }
+        }
+        const keyRoom = this.world.getRoomName(nearest.pos);
+        replyMessage = `${activeKeys.length} Keys active! Closest one to you is in the ${keyRoom}.`;
+        replyKind = 'CAM';
+      }
+    } else if (/(armory|gun|gatling|ammo|weapon|caseoh|logic|shoot)/i.test(lower)) {
+      const armorer = armedCrew[0] ?? aliveCrew[0];
+      replySpeaker = armorer ? armorer.name : 'Ship AI';
+      replyRoom = 'Armory & Weapons Bay';
+      bubblePos = armorer?.pos;
+      replyMessage = this.playerHasGatling
+        ? `${armedCrew.length} crew armed with Gatlings! Refill your drum at the West Armory bench anytime.`
+        : `Head to the West Armory workbench [E] for 3-step Gatling assembly! ${armedCrew.length} crew already armed.`;
+      replyKind = 'SYSTEM';
+    } else if (/(pod|escape|launch|terminal|calibrate|save)/i.test(lower)) {
+      replySpeaker = 'Ship AI';
+      replyRoom = 'Escape Pod Bay';
+      if (this.phase === 'LAUNCH_COUNTDOWN') {
+        replyMessage = `Pod launches in ${this.countdownSeconds.toFixed(1)}s! Get onto the green East Wing Escape Pod pad!`;
+        replyKind = 'SYSTEM';
+      } else if (this.phase === 'SETUP_ESCAPE_PODS') {
+        const remaining = this.world.setupTerminals
+          .filter((t) => !t.completed)
+          .map((t) => t.label);
+        replyMessage = `Calibrated ${3 - remaining.length}/3 terminals. Still needed: ${remaining.join(', ')}.`;
+        replyKind = 'SYSTEM';
+      } else {
+        replyMessage = 'Escape Pods are standby in the East Wing. Inspect the Camera Room first.';
+        replyKind = 'SYSTEM';
+      }
+    } else if (/(help|cover|follow|rally|backup|with me|health|hp|heal)/i.test(lower)) {
+      const playerWp = this.findNearestWaypointId(this.playerPos);
+      const candidates = (armedCrew.length > 0 ? armedCrew : aliveCrew)
+        .slice()
+        .sort(
+          (a, b) =>
+            a.pos.distanceToSquared(this.playerPos) - b.pos.distanceToSquared(this.playerPos)
+        )
+        .slice(0, 6);
+      candidates.forEach((c) => {
+        c.targetWaypointId = playerWp;
+      });
+      const lead = candidates[0];
+      replySpeaker = lead ? lead.name : 'Suit Medical';
+      replyRoom = lead ? this.world.getRoomName(lead.pos) : playerRoom;
+      bubblePos = lead?.pos;
+      if (this.playerHealth <= 45) {
+        replyMessage = `Suit HP is ${Math.ceil(this.playerHealth)}%! Stay clear of hits for 5s to trigger med-gel regen — ${candidates.length} crew moving to ${playerRoom}!`;
+        replyKind = 'CHASE';
+      } else if (lead) {
+        replyMessage = `Copy that, Commander! ${candidates.length} of us are rallying to ${playerRoom} right now!`;
+        replyKind = activeThreat ? 'SYSTEM' : 'PEACEFUL';
+      } else {
+        replyMessage = 'No spare crew nearby — hold tight and watch your corners!';
+        replyKind = 'CHASE';
+      }
+    } else if (/(na branyo|o algo|key key|2-78|278|jupiter|youtuber)/i.test(lower)) {
+      if (possessedCrew.length > 0 && Math.random() < 0.65) {
+        const posCrew = possessedCrew[Math.floor(Math.random() * possessedCrew.length)];
+        replySpeaker = `${posCrew.name} (Possessed)`;
+        replyRoom = this.world.getRoomName(posCrew.pos);
+        replyMessage = 'Na branyo 278... O algo... you cannot outrun the Keys, Commander...';
+        replyKind = 'POSSESS';
+        bubblePos = posCrew.pos;
+        bubbleHeight = 2.75;
+        bubbleVariant = 'POSSESSED';
+      } else if (activeThreat) {
+        const witness = aliveCrew[0];
+        replySpeaker = witness ? witness.name : 'Crew';
+        bubblePos = witness?.pos;
+        replyMessage = "Stop chanting that—the Keys swarm toward the sound! Get to the pods!";
+        replyKind = 'CHASE';
+      } else {
+        const happy = aliveCrew[Math.floor(Math.random() * Math.max(1, aliveCrew.length))];
+        replySpeaker = happy ? happy.name : 'Crew';
+        replyRoom = 'Crew Lounge';
+        bubblePos = happy?.pos;
+        replyMessage = 'Wait until the mission log reaches Nabrany 2-78—best crew in the system!';
+        replyKind = 'PEACEFUL';
+      }
+    } else {
+      const responder = aliveCrew
+        .slice()
+        .sort(
+          (a, b) =>
+            a.pos.distanceToSquared(this.playerPos) - b.pos.distanceToSquared(this.playerPos)
+        )[0];
+      if (responder) {
+        replyRoom = this.world.getRoomName(responder.pos);
+        replySpeaker = responder.name;
+        bubblePos = responder.pos;
+        if (!activeThreat) {
+          const chillReplies = [
+            `Loud and clear from the ${replyRoom}, Commander!`,
+            'All decks steady and peaceful here. Glad to be aboard!',
+            'Copy that, Commander — enjoying the calm before orbital drop!',
+          ];
+          replyMessage = chillReplies[Math.floor(Math.random() * chillReplies.length)];
+          replyKind = 'PEACEFUL';
+        } else {
+          replyMessage = `Copy, Commander! ${aliveCrew.length} crew alive — staying sharp in the ${replyRoom}!`;
+          replyKind = 'SYSTEM';
+        }
+      }
+    }
+
+    this.pendingChatReplies.push({
+      delay: 0.45,
+      speaker: replySpeaker,
+      message: replyMessage,
+      kind: replyKind,
+      room: replyRoom,
+      bubblePos,
+      bubbleHeight,
+      bubbleVariant,
+    });
+    this.emitHud();
+  }
+
   public setFiringGatling(firing: boolean) {
     this.isFiringGatling = firing;
+  }
+
+  private beginGatlingReload() {
+    if (!this.playerHasGatling || this.gatlingReloadTimer > 0) return;
+    this.gatlingReloadTimer = 1.5;
+    this.isFiringGatling = false;
+    soundEngine.playGatlingAssemble(false);
+    soundEngine.playCaseOhReloadClip();
+    this.triggerTransmission('Commander', 'RELOADING!', 'PLAYER', true, undefined, true);
+    this.emitHud();
   }
 
   public reloadGatling() {
     if (!this.playerHasGatling || this.gatlingReloadTimer > 0) return;
     if (this.gatlingAmmo >= this.gatlingMaxAmmo) return;
-    this.gatlingReloadTimer = 1.5;
-    this.isFiringGatling = false;
-    soundEngine.playGatlingAssemble(false);
-    this.emitHud();
+    this.beginGatlingReload();
   }
 
   public triggerInteract() {
@@ -739,14 +982,8 @@ export class NabranyEngine {
         this.gatlingAmmo = this.gatlingMaxAmmo;
         this.gatlingReloadTimer = 0;
         this.playerGatlingRig.group.visible = true;
-        this.triggerTransmission(
-          'ARMORY // GATLING ONLINE',
-          this.controlMode === 'MOBILE'
-            ? 'Gatling Gun assembled! Hold Fire to blast Key Aliens!'
-            : 'Gatling Gun assembled! Left-Click or hold [G] to shred Key Aliens!',
-          'SYSTEM',
-          true
-        );
+        soundEngine.playCaseOhGunClip();
+        this.triggerTransmission('Commander', 'I GOT A GUNN!!!', 'PLAYER', true, undefined, true);
       }
       this.emitHud();
     } else if (prompt.id === 'armory_refill') {
@@ -785,8 +1022,9 @@ export class NabranyEngine {
     this.screenShake = 0.25;
     soundEngine.playSonicPulse();
 
-    // Stun any Key Alien or Possessed Crew within 9.5m
+    // Stun any alive Key Alien or Possessed Crew within 9.5m
     this.keyAliens.forEach((k) => {
+      if (k.dead) return;
       if (k.pos.distanceTo(this.playerPos) < 9.5) {
         k.stunTimer = 5.5;
         k.chantTimer = 0;
@@ -845,6 +1083,7 @@ export class NabranyEngine {
     this.phase = 'LAUNCH_COUNTDOWN';
     this.countdownSeconds = 30.0;
     this.lastCountdownBeep = 31;
+    this.t5AudioStarted = false;
     (this.world.escapePodThruster.material as THREE.MeshBasicMaterial).color.setHex(0x22d3ee);
     (this.world.escapePodBoardingPad.material as THREE.MeshBasicMaterial).color.setHex(0x10b981);
     this.world.escapePodBeacon.color.setHex(0x10b981);
@@ -858,11 +1097,38 @@ export class NabranyEngine {
     this.emitHud();
   }
 
+  private formatElapsedLabel(): string {
+    const secs = Math.max(0, Math.floor(this.elapsedTime));
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  private pushChatMessage(
+    speaker: string,
+    message: string,
+    kind: DialogueKind,
+    room: string
+  ) {
+    this.chatCounter += 1;
+    const entry: ChatMessage = {
+      id: this.chatCounter,
+      speaker,
+      message,
+      kind,
+      room,
+      timeLabel: this.formatElapsedLabel(),
+    };
+    this.chatMessages = [...this.chatMessages.slice(-39), entry];
+  }
+
   private triggerTransmission(
     speaker: string,
     message: string,
     kind: DialogueKind = 'SYSTEM',
-    speakPriority = false
+    speakPriority = false,
+    bubbleTarget?: { pos: THREE.Vector3; heightOffset?: number; variant?: BubbleVariant },
+    skipSpeech = false
   ) {
     this.transmissionCounter += 1;
     this.transmissionAlert = {
@@ -872,9 +1138,19 @@ export class NabranyEngine {
       id: this.transmissionCounter,
     };
     this.transmissionClearTimer = 4.2;
+    this.pushChatMessage(speaker, message, kind, this.world.getRoomName(this.playerPos));
+    if (bubbleTarget) {
+      this.chatBubbles.showBubble(
+        message,
+        bubbleTarget.pos,
+        bubbleTarget.heightOffset ?? (kind === 'POSSESS' ? 2.75 : 2.55),
+        bubbleTarget.variant ?? (kind === 'POSSESS' ? 'POSSESSED' : 'CREW')
+      );
+    }
     if (message.toLowerCase().includes('na branyo')) {
       soundEngine.playNaBranyoChant();
     }
+    if (skipSpeech) return;
 
     if (kind === 'PEACEFUL') {
       soundEngine.speakDialogue(message, 'PEACEFUL', speakPriority);
@@ -884,6 +1160,8 @@ export class NabranyEngine {
       soundEngine.speakDialogue(message, 'DYING', speakPriority);
     } else if (kind === 'POSSESS') {
       soundEngine.speakDialogue(message, 'POSSESSED', speakPriority);
+    } else if (kind === 'PLAYER') {
+      soundEngine.speakDialogue(message, 'SHOUT', speakPriority);
     } else {
       soundEngine.speakDialogue(message, 'CREW', speakPriority);
     }
@@ -917,6 +1195,8 @@ export class NabranyEngine {
     this.grabberKind = 'KEY_ALIEN';
     this.grabTimer = this.grabDuration;
     this.escapeProgress = 0;
+    this.playerOutOfCombatTimer = 0;
+    this.playerHealth = Math.max(10, this.playerHealth - 15);
     this.isFiringGatling = false;
     this.pendingDeathReason = reason;
 
@@ -969,6 +1249,8 @@ export class NabranyEngine {
     this.grabberKind = 'POSSESSED';
     this.grabTimer = this.grabDuration;
     this.escapeProgress = 0;
+    this.playerOutOfCombatTimer = 0;
+    this.playerHealth = Math.max(10, this.playerHealth - 15);
     this.isFiringGatling = false;
     this.pendingDeathReason = reason;
 
@@ -997,7 +1279,10 @@ export class NabranyEngine {
       this.elapsedTime,
       crew.phaseOffset,
       false,
-      'POSSESSED'
+      'POSSESSED',
+      false,
+      crew.hp / crew.maxHp,
+      this.yaw
     );
     this.instancedCrew.commitMatrices();
 
@@ -1032,6 +1317,7 @@ export class NabranyEngine {
 
     // Push back & briefly stun any nearby swarming Keys so breaking free gives breathing room
     this.keyAliens.forEach((k) => {
+      if (k.dead) return;
       const d = k.pos.distanceTo(this.playerPos);
       if (d < 4.2) {
         k.stunTimer = Math.max(k.stunTimer, 4.5);
@@ -1064,7 +1350,10 @@ export class NabranyEngine {
         this.elapsedTime,
         this.grabbingCrew.phaseOffset,
         false,
-        'POSSESSED'
+        'POSSESSED',
+        false,
+        this.grabbingCrew.hp / this.grabbingCrew.maxHp,
+        this.yaw
       );
       this.instancedCrew.commitMatrices();
     }
@@ -1073,6 +1362,8 @@ export class NabranyEngine {
     this.grabbingCrew = null;
     this.grabberKind = null;
     this.grabImmunityTimer = 2.6;
+    this.playerDamageCooldown = 1.5;
+    this.playerHealth = Math.max(this.playerHealth, 15);
     this.escapeProgress = 0;
     this.screenShake = 0.35;
     this.camera.rotation.z = 0;
@@ -1118,6 +1409,7 @@ export class NabranyEngine {
   private triggerDeath(reason: string, attackerPos?: THREE.Vector3) {
     if (this.phase === 'DEAD' || this.phase === 'VICTORY') return;
     this.phase = 'DEAD';
+    this.playerHealth = 0;
     this.deathReason = reason;
     if (attackerPos) {
       this.grabbedByPos.copy(attackerPos);
@@ -1388,6 +1680,19 @@ export class NabranyEngine {
     if (this.armoryReportCooldown > 0) {
       this.armoryReportCooldown = Math.max(0, this.armoryReportCooldown - dt);
     }
+    if (this.playerDamageCooldown > 0) {
+      this.playerDamageCooldown = Math.max(0, this.playerDamageCooldown - dt);
+    }
+    this.playerOutOfCombatTimer += dt;
+    if (
+      this.playerOutOfCombatTimer >= 5.0 &&
+      this.playerHealth > 0 &&
+      this.playerHealth < this.playerMaxHealth &&
+      this.phase !== 'GRABBED' &&
+      this.phase !== 'STABBING'
+    ) {
+      this.playerHealth = Math.min(this.playerMaxHealth, this.playerHealth + 5 * dt);
+    }
     this.anyCrewUsingCams = false;
 
     const playerWp = this.findNearestWaypointId(this.playerPos);
@@ -1448,9 +1753,26 @@ export class NabranyEngine {
                 `${crew.name} (possessed by "Na branyo 278") grabbed and killed you in the ${this.world.getRoomName(this.playerPos)}.`
               );
               break;
+            } else if (
+              distSqToPlayer < 2.5 &&
+              this.grabImmunityTimer <= 0.6 &&
+              this.playerDamageCooldown <= 0
+            ) {
+              this.playerDamageCooldown = 1.1;
+              this.playerOutOfCombatTimer = 0;
+              this.playerHealth = Math.max(0, this.playerHealth - 16);
+              this.screenShake = Math.max(this.screenShake, 0.3);
+              soundEngine.playScream('PANIC');
+              if (this.playerHealth <= 0) {
+                this.triggerDeath(
+                  `${crew.name} (possessed by "Na branyo 278") overwhelmed you in the ${this.world.getRoomName(this.playerPos)}.`,
+                  crew.pos
+                );
+                break;
+              }
             }
           } else if (nearestAlive) {
-            // Chase nearby ALIVE crewmate to kill or occasionally possess them
+            // Chase nearby ALIVE crewmate to damage, kill, or occasionally possess them
             moving = true;
             _toTarget.subVectors(nearestAlive.pos, crew.pos);
             _toTarget.y = 0;
@@ -1478,7 +1800,7 @@ export class NabranyEngine {
           }
           this.resolveMovementWithWalls(crew.pos, this.world.shipWalls, 0.42);
 
-          // Possessed crewmate mostly kills ALIVE crewmates, occasionally possessing them (~25%)
+          // Possessed crewmate damages ALIVE crewmates per strike; at 0 HP kills (75%) or possesses (25%)
           if (crew.infectCooldown <= 0) {
             for (let j = 0; j < this.crewActors.length; j++) {
               const victim = this.crewActors[j];
@@ -1486,35 +1808,42 @@ export class NabranyEngine {
               const dSq = (victim.pos.x - crew.pos.x) ** 2 + (victim.pos.z - crew.pos.z) ** 2;
               if (dSq < 1.56) {
                 victim.usingCamsTimer = 0;
-                crew.infectCooldown = 2.4;
-                if (Math.random() < 0.25) {
-                  victim.status = 'POSSESSED';
-                  victim.hasGatling = false;
-                  victim.infectCooldown = 2.0;
-                  this.instancedCrew.setStatusColor(victim.index, 'POSSESSED');
-                  if (this.possessionAlertCooldown <= 0) {
-                    this.possessionAlertCooldown = 2.8;
-                    this.triggerTransmission(
-                      `${crew.name.toUpperCase()} -> ${victim.name.toUpperCase()}`,
-                      `Na branyo 278! ${victim.name} was possessed by ${crew.name}!`,
-                      'POSSESS'
-                    );
-                  }
-                } else {
-                  victim.status = 'DEAD';
-                  victim.hasGatling = false;
-                  this.instancedCrew.setStatusColor(victim.index, 'DEAD');
-                  this.recordCrewDeath(victim, `Killed by ${crew.name} (Possessed)`);
-                  soundEngine.playScream('KILL');
-                  if (this.possessionAlertCooldown <= 0) {
-                    this.possessionAlertCooldown = 2.8;
-                    const line = KILL_DIALOGUES[Math.floor(Math.random() * KILL_DIALOGUES.length)];
-                    this.triggerTransmission(
-                      `${victim.name.toUpperCase()} // KILLED`,
-                      line,
-                      'KILL',
-                      true
-                    );
+                victim.hp = Math.max(0, victim.hp - 40);
+                crew.infectCooldown = 1.6;
+                if (victim.hp <= 0) {
+                  if (Math.random() < 0.25) {
+                    victim.status = 'POSSESSED';
+                    victim.hp = victim.maxHp;
+                    victim.hasGatling = false;
+                    victim.infectCooldown = 2.0;
+                    this.instancedCrew.setStatusColor(victim.index, 'POSSESSED');
+                    if (this.possessionAlertCooldown <= 0) {
+                      this.possessionAlertCooldown = 2.8;
+                      this.triggerTransmission(
+                        victim.name,
+                        `Na branyo 278! ${victim.name} was possessed by ${crew.name}!`,
+                        'POSSESS',
+                        false,
+                        { pos: victim.pos, heightOffset: 2.75, variant: 'POSSESSED' }
+                      );
+                    }
+                  } else {
+                    victim.status = 'DEAD';
+                    victim.hp = 0;
+                    victim.hasGatling = false;
+                    this.instancedCrew.setStatusColor(victim.index, 'DEAD');
+                    this.recordCrewDeath(victim, `Killed by ${crew.name} (Possessed)`);
+                    soundEngine.playScream('KILL');
+                    if (this.possessionAlertCooldown <= 0) {
+                      this.possessionAlertCooldown = 2.8;
+                      const line = KILL_DIALOGUES[Math.floor(Math.random() * KILL_DIALOGUES.length)];
+                      this.triggerTransmission(
+                        `${victim.name.toUpperCase()} // KILLED`,
+                        line,
+                        'KILL',
+                        true
+                      );
+                    }
                   }
                 }
                 break;
@@ -1532,7 +1861,7 @@ export class NabranyEngine {
           if (activeThreat) {
             for (let k = 0; k < this.keyAliens.length; k++) {
               const al = this.keyAliens[k];
-              if (al.stunTimer > 0) continue;
+              if (al.dead || al.stunTimer > 0) continue;
               const dSq = (al.pos.x - crew.pos.x) ** 2 + (al.pos.z - crew.pos.z) ** 2;
               if (dSq < closestDangerDistSq) {
                 closestDangerDistSq = dSq;
@@ -1597,6 +1926,7 @@ export class NabranyEngine {
 
               if (nearestAlienTarget) {
                 nearestAlienTarget.hp -= 1;
+                nearestAlienTarget.hitFlashTimer = 0.06;
                 nearestAlienTarget.pos.addScaledVector(_toTarget, 0.38);
                 this.resolveMovementWithWalls(nearestAlienTarget.pos, this.world.shipWalls, 0.52);
                 if (nearestAlienTarget.hp <= 0) {
@@ -1604,8 +1934,16 @@ export class NabranyEngine {
                   nearestAlienTarget.hp = nearestAlienTarget.maxHp;
                 }
               } else if (nearestPossessedTarget) {
+                nearestPossessedTarget.hp = Math.max(0, nearestPossessedTarget.hp - 18);
                 nearestPossessedTarget.pos.addScaledVector(_toTarget, 0.3);
-                if (Math.random() < 0.45) {
+                if (nearestPossessedTarget.hp <= 0) {
+                  nearestPossessedTarget.status = 'DEAD';
+                  nearestPossessedTarget.stunTimer = 0;
+                  nearestPossessedTarget.hasGatling = false;
+                  this.instancedCrew.setStatusColor(nearestPossessedTarget.index, 'DEAD');
+                  this.recordCrewDeath(nearestPossessedTarget, 'Neutralized by Armed Crew');
+                  soundEngine.playScream('KILL');
+                } else if (Math.random() < 0.45) {
                   nearestPossessedTarget.stunTimer = 4.5;
                 }
               }
@@ -1626,9 +1964,11 @@ export class NabranyEngine {
               const line = CHASE_DIALOGUES[Math.floor(Math.random() * CHASE_DIALOGUES.length)];
               soundEngine.playScream('PANIC');
               this.triggerTransmission(
-                `${crew.name.toUpperCase()} // CHASED`,
+                crew.name,
                 line,
-                'CHASE'
+                'CHASE',
+                false,
+                { pos: crew.pos, heightOffset: 2.55, variant: 'CREW' }
               );
             }
           } else if (crew.usingCamsTimer > 0) {
@@ -1639,16 +1979,32 @@ export class NabranyEngine {
             this.anyCrewUsingCams = true;
 
             if (this.phase === 'GO_TO_CAMERA_ROOM' || this.phase === 'CAMERA_REVEAL') {
-              // Crewmate sees the Key Aliens on the cams & automatically skips the cam check!
-              this.skipCamsByCrew(crew);
+              if (this.preAttackSeconds <= 0) {
+                // Crewmate sees the Key Aliens on the cams once the 1-minute peaceful window ends
+                this.skipCamsByCrew(crew);
+              } else if (this.camReportCooldown <= 0) {
+                this.camReportCooldown = 12.0;
+                this.triggerTransmission(
+                  crew.name,
+                  'Camera sensors all green so far—enjoy the quiet!',
+                  'PEACEFUL',
+                  false,
+                  { pos: crew.pos, heightOffset: 2.55, variant: 'CREW' }
+                );
+              }
             } else if (this.camReportCooldown <= 0 && activeThreat && this.keyAliens.length > 0) {
-              const spotted = this.keyAliens[Math.floor(Math.random() * this.keyAliens.length)];
-              this.camReportCooldown = 7.5;
-              this.triggerTransmission(
-                `CAM ROOM // ${crew.name.toUpperCase()}`,
-                `I see a Key Alien on the cams in the ${this.world.getRoomName(spotted.pos)}!`,
-                'CAM'
-              );
+              const liveKeys = this.keyAliens.filter((k) => !k.dead);
+              if (liveKeys.length > 0) {
+                const spotted = liveKeys[Math.floor(Math.random() * liveKeys.length)];
+                this.camReportCooldown = 7.5;
+                this.triggerTransmission(
+                  crew.name,
+                  `I see a Key Alien on the cams in the ${this.world.getRoomName(spotted.pos)}!`,
+                  'CAM',
+                  false,
+                  { pos: crew.pos, heightOffset: 2.55, variant: 'CREW' }
+                );
+              }
             }
           } else {
             // Check if walking past the Camera Room console -> step up & use cams!
@@ -1664,7 +2020,10 @@ export class NabranyEngine {
               crew.camCooldown = 14.0;
               crew.yaw = -Math.PI / 2;
               this.anyCrewUsingCams = true;
-              if (this.phase === 'GO_TO_CAMERA_ROOM' || this.phase === 'CAMERA_REVEAL') {
+              if (
+                (this.phase === 'GO_TO_CAMERA_ROOM' || this.phase === 'CAMERA_REVEAL') &&
+                this.preAttackSeconds <= 0
+              ) {
                 this.skipCamsByCrew(crew);
               }
             } else if (!crew.hasGatling && distToBenchSq < 10.5 && (activeThreat || crew.index < 4)) {
@@ -1680,9 +2039,11 @@ export class NabranyEngine {
                 if (this.armoryReportCooldown <= 0 && activeThreat) {
                   this.armoryReportCooldown = 6.5;
                   this.triggerTransmission(
-                    `ARMORY // ${crew.name.toUpperCase()}`,
+                    crew.name,
                     'Assembled a Gatling gun in the Armory! Covering the corridors!',
-                    'SYSTEM'
+                    'SYSTEM',
+                    false,
+                    { pos: crew.pos, heightOffset: 2.55, variant: 'CREW' }
                   );
                 }
               }
@@ -1776,7 +2137,9 @@ export class NabranyEngine {
         crew.phaseOffset,
         moving,
         crew.status,
-        crew.hasGatling
+        crew.hasGatling,
+        crew.hp / crew.maxHp,
+        this.yaw
       );
     }
     this.instancedCrew.commitMatrices();
@@ -1791,6 +2154,33 @@ export class NabranyEngine {
 
     for (let kIdx = 0; kIdx < this.keyAliens.length; kIdx++) {
       const alien = this.keyAliens[kIdx];
+      if (alien.hitFlashTimer > 0) {
+        alien.hitFlashTimer = Math.max(0, alien.hitFlashTimer - dt);
+      }
+
+      if (alien.dead) {
+        if (alien.deathAnim < 1) {
+          alien.deathAnim = Math.min(1, alien.deathAnim + dt * 1.18);
+        }
+        this.instancedKeys.updateInstance(
+          alien.index,
+          alien.pos,
+          alien.yaw,
+          this.elapsedTime + alien.phaseOffset,
+          0,
+          _playerHead,
+          false,
+          false,
+          null,
+          false,
+          alien.deathAnim,
+          alien.hitFlashTimer > 0,
+          0,
+          this.yaw
+        );
+        continue;
+      }
+
       if (alien.stunTimer > 0) {
         alien.stunTimer = Math.max(0, alien.stunTimer - dt);
       }
@@ -1867,57 +2257,81 @@ export class NabranyEngine {
 
         this.resolveMovementWithWalls(alien.pos, this.world.shipWalls, 0.52);
 
-        // Grab check on Player -> Initiate Grab Struggle + Stab Animation!
+        // Grab check on Player -> Initiate Grab Struggle OR deal Key-Blade slash damage!
         const newDistPlayer = Math.hypot(
           alien.pos.x - this.playerPos.x,
           alien.pos.z - this.playerPos.z
         );
-        if (newDistPlayer < 1.2 && this.grabImmunityTimer <= 0) {
+        if (newDistPlayer < 1.18 && this.grabImmunityTimer <= 0) {
           this.beginGrab(
             alien,
             `Grabbed and stabbed to death by a Key Alien in the ${this.world.getRoomName(this.playerPos)}.`
           );
           break;
+        } else if (
+          newDistPlayer < 2.25 &&
+          this.grabImmunityTimer <= 0.6 &&
+          this.playerDamageCooldown <= 0
+        ) {
+          this.playerDamageCooldown = 1.1;
+          this.playerOutOfCombatTimer = 0;
+          this.playerHealth = Math.max(0, this.playerHealth - 22);
+          this.screenShake = Math.max(this.screenShake, 0.35);
+          alien.stabTimer = 0.85;
+          soundEngine.playKeyStab();
+          if (this.playerHealth <= 0) {
+            this.triggerDeath(
+              `Slashed down by a Key Alien in the ${this.world.getRoomName(this.playerPos)}.`,
+              alien.pos
+            );
+            break;
+          }
         }
 
-        // Catch check on Alive Crewmates -> Mostly kill (90%), occasionally possess (10%)!
+        // Catch check on Alive Crewmates -> Slash HP down; at 0 HP kill (90%) or possess (10%)!
         for (let c = 0; c < this.crewActors.length; c++) {
           const member = this.crewActors[c];
           if (member.status !== 'ALIVE') continue;
           const dSq = (member.pos.x - alien.pos.x) ** 2 + (member.pos.z - alien.pos.z) ** 2;
           if (dSq < 1.56) {
             member.usingCamsTimer = 0;
-            if (Math.random() < 0.1) {
-              member.status = 'POSSESSED';
-              member.hasGatling = false;
-              member.infectCooldown = 2.4;
-              this.instancedCrew.setStatusColor(member.index, 'POSSESSED');
-              alien.chantTimer = 1.8;
-              alien.stabTimer = 1.65;
-              if (this.possessionAlertCooldown <= 0) {
-                this.possessionAlertCooldown = 2.8;
-                this.triggerTransmission(
-                  `KEY ENTITY -> ${member.name.toUpperCase()}`,
-                  `Na branyo 278! ${member.name} has been possessed!`,
-                  'POSSESS'
-                );
-              }
-            } else {
-              member.status = 'DEAD';
-              member.hasGatling = false;
-              this.instancedCrew.setStatusColor(member.index, 'DEAD');
-              this.recordCrewDeath(member, 'Killed by Key Alien');
-              soundEngine.playScream('KILL');
-              alien.stabTimer = 1.65;
-              if (this.possessionAlertCooldown <= 0) {
-                this.possessionAlertCooldown = 2.8;
-                const line = KILL_DIALOGUES[Math.floor(Math.random() * KILL_DIALOGUES.length)];
-                this.triggerTransmission(
-                  `${member.name.toUpperCase()} // KILLED`,
-                  line,
-                  'KILL',
-                  true
-                );
+            member.hp = Math.max(0, member.hp - 52);
+            alien.stabTimer = 1.15;
+            if (member.hp <= 0) {
+              if (Math.random() < 0.1) {
+                member.status = 'POSSESSED';
+                member.hp = member.maxHp;
+                member.hasGatling = false;
+                member.infectCooldown = 2.4;
+                this.instancedCrew.setStatusColor(member.index, 'POSSESSED');
+                alien.chantTimer = 1.8;
+                alien.stabTimer = 1.65;
+                if (this.possessionAlertCooldown <= 0) {
+                  this.possessionAlertCooldown = 2.8;
+                  this.triggerTransmission(
+                    `KEY ENTITY -> ${member.name.toUpperCase()}`,
+                    `Na branyo 278! ${member.name} has been possessed!`,
+                    'POSSESS'
+                  );
+                }
+              } else {
+                member.status = 'DEAD';
+                member.hp = 0;
+                member.hasGatling = false;
+                this.instancedCrew.setStatusColor(member.index, 'DEAD');
+                this.recordCrewDeath(member, 'Killed by Key Alien');
+                soundEngine.playScream('KILL');
+                alien.stabTimer = 1.65;
+                if (this.possessionAlertCooldown <= 0) {
+                  this.possessionAlertCooldown = 2.8;
+                  const line = KILL_DIALOGUES[Math.floor(Math.random() * KILL_DIALOGUES.length)];
+                  this.triggerTransmission(
+                    `${member.name.toUpperCase()} // KILLED`,
+                    line,
+                    'KILL',
+                    true
+                  );
+                }
               }
             }
             break;
@@ -1935,7 +2349,11 @@ export class NabranyEngine {
         alien.stunTimer > 0,
         alien.chantTimer > 0,
         alien.stabTimer > 0 ? 1 - alien.stabTimer / 1.65 : null,
-        false
+        false,
+        null,
+        alien.hitFlashTimer > 0,
+        alien.hp / alien.maxHp,
+        this.yaw
       );
     }
     this.instancedKeys.commitMatrices();
@@ -2043,7 +2461,7 @@ export class NabranyEngine {
 
         for (let k = 0; k < this.keyAliens.length; k++) {
           const al = this.keyAliens[k];
-          if (al.stunTimer > 0) continue;
+          if (al.dead) continue;
           _toTarget.set(
             al.pos.x - this.camera.position.x,
             1.25 - this.camera.position.y,
@@ -2061,7 +2479,7 @@ export class NabranyEngine {
 
         for (let c = 0; c < this.crewActors.length; c++) {
           const cr = this.crewActors[c];
-          if (cr.status !== 'POSSESSED' || cr.stunTimer > 0) continue;
+          if (cr.status !== 'POSSESSED') continue;
           _toTarget.set(
             cr.pos.x - this.camera.position.x,
             1.15 - this.camera.position.y,
@@ -2084,22 +2502,42 @@ export class NabranyEngine {
 
         if (hitAlien) {
           hitAlien.hp -= 1;
-          hitAlien.pos.x += _rayDir.x * 0.62;
-          hitAlien.pos.z += _rayDir.z * 0.62;
+          hitAlien.hitFlashTimer = 0.085;
+          hitAlien.pos.x += _rayDir.x * 0.65;
+          hitAlien.pos.z += _rayDir.z * 0.65;
           this.resolveMovementWithWalls(hitAlien.pos, this.world.shipWalls, 0.52);
           if (hitAlien.hp <= 0) {
-            hitAlien.stunTimer = 14.0;
-            hitAlien.hp = hitAlien.maxHp;
-            this.screenShake = Math.max(this.screenShake, 0.2);
+            hitAlien.dead = true;
+            hitAlien.deathAnim = 0.001;
+            hitAlien.stunTimer = 0;
+            hitAlien.chantTimer = 0;
+            hitAlien.stabTimer = 0;
+            hitAlien.yaw = Math.atan2(
+              this.playerPos.x - hitAlien.pos.x,
+              this.playerPos.z - hitAlien.pos.z
+            );
+            soundEngine.playKeyDeath();
+            this.screenShake = Math.max(this.screenShake, 0.24);
           }
         } else if (hitPossessed) {
+          hitPossessed.hp = Math.max(0, hitPossessed.hp - 34);
           hitPossessed.pos.x += _rayDir.x * 0.42;
           hitPossessed.pos.z += _rayDir.z * 0.42;
-          hitPossessed.stunTimer = 5.0;
+          this.resolveMovementWithWalls(hitPossessed.pos, this.world.shipWalls, 0.42);
+          if (hitPossessed.hp <= 0) {
+            hitPossessed.status = 'DEAD';
+            hitPossessed.stunTimer = 0;
+            hitPossessed.hasGatling = false;
+            this.instancedCrew.setStatusColor(hitPossessed.index, 'DEAD');
+            this.recordCrewDeath(hitPossessed, 'Neutralized (Was Possessed)');
+            soundEngine.playScream('KILL');
+          } else {
+            hitPossessed.stunTimer = 4.5;
+          }
         }
 
         if (this.gatlingAmmo <= 0) {
-          this.gatlingReloadTimer = 1.5;
+          this.beginGatlingReload();
         }
       }
     } else {
@@ -2187,6 +2625,30 @@ export class NabranyEngine {
           this.transmissionAlert = null;
         }
       }
+      if (this.pendingChatReplies.length > 0) {
+        for (let i = this.pendingChatReplies.length - 1; i >= 0; i--) {
+          const item = this.pendingChatReplies[i];
+          item.delay -= dt;
+          if (item.delay <= 0) {
+            this.pendingChatReplies.splice(i, 1);
+            soundEngine.playChatPing(true);
+            this.triggerTransmission(
+              item.speaker,
+              item.message,
+              item.kind,
+              true,
+              item.bubblePos
+                ? {
+                    pos: item.bubblePos,
+                    heightOffset: item.bubbleHeight,
+                    variant: item.bubbleVariant,
+                  }
+                : undefined
+            );
+            this.emitHud();
+          }
+        }
+      }
       if (this.deceasedPhotoCooldown > 0) {
         this.deceasedPhotoCooldown = Math.max(0, this.deceasedPhotoCooldown - dt);
       }
@@ -2205,9 +2667,11 @@ export class NabranyEngine {
           this.peacefulDialogueIdx += 1;
           const speakerCrew = this.crewActors[(this.peacefulDialogueIdx * 7) % this.crewActors.length];
           this.triggerTransmission(
-            `${(speakerCrew?.name ?? 'CREW #012').toUpperCase()} // ${this.world.getRoomName(speakerCrew?.pos ?? this.playerPos).toUpperCase()}`,
+            speakerCrew?.name ?? 'Crew #012',
             line,
-            'PEACEFUL'
+            'PEACEFUL',
+            false,
+            speakerCrew ? { pos: speakerCrew.pos, heightOffset: 2.55, variant: 'CREW' } : undefined
           );
         }
       }
@@ -2235,6 +2699,7 @@ export class NabranyEngine {
           this.camera.updateProjectionMatrix();
           this.phase = 'TRANSIT_TO_PLANET';
           this.transitTimer = 0;
+          this.preAttackSeconds = 60.0;
           this.peacefulDialogueCooldown = 3.0;
           soundEngine.playWarpTransit();
           this.triggerTransmission(
@@ -2248,6 +2713,7 @@ export class NabranyEngine {
       } else if (this.phase === 'TRANSIT_TO_PLANET') {
         this.updatePlayer(dt);
         this.transitTimer += dt;
+        this.preAttackSeconds = Math.max(0, this.preAttackSeconds - dt);
         const t = Math.min(1, this.transitTimer / 5.5);
 
         // Animate warp streaks & approaching Nabrany 2-78 Planet
@@ -2279,9 +2745,20 @@ export class NabranyEngine {
         }
       } else if (this.phase === 'GRABBED') {
         this.grabTimer -= dt;
+        this.playerOutOfCombatTimer = 0;
+        this.playerHealth = Math.max(0, this.playerHealth - 22 * dt);
         this.screenShake = 0.28;
         if (this.phaseBeforeGrab === 'LAUNCH_COUNTDOWN') {
           this.countdownSeconds = Math.max(0, this.countdownSeconds - dt);
+          const ceilSec = Math.ceil(this.countdownSeconds);
+          if (ceilSec < this.lastCountdownBeep && ceilSec > 0) {
+            this.lastCountdownBeep = ceilSec;
+            soundEngine.playCountdownBeep(ceilSec <= 10);
+            if (ceilSec <= 5 && !this.t5AudioStarted) {
+              this.t5AudioStarted = true;
+              soundEngine.playT5CountdownClip();
+            }
+          }
         }
 
         if (this.grabbingAlien) {
@@ -2305,12 +2782,16 @@ export class NabranyEngine {
             this.elapsedTime * 2.4,
             this.grabbingCrew.phaseOffset,
             true,
-            'POSSESSED'
+            'POSSESSED',
+            false,
+            this.grabbingCrew.hp / this.grabbingCrew.maxHp,
+            this.yaw
           );
           this.instancedCrew.commitMatrices();
         }
 
-        if (this.grabTimer <= 0) {
+        if (this.grabTimer <= 0 || this.playerHealth <= 0) {
+          this.playerHealth = 0;
           this.phase = 'STABBING';
           this.stabTimer = 0;
           this.stabSoundPlayed = false;
@@ -2370,7 +2851,10 @@ export class NabranyEngine {
             this.elapsedTime * 3.0,
             this.grabbingCrew.phaseOffset,
             true,
-            'POSSESSED'
+            'POSSESSED',
+            false,
+            this.grabbingCrew.hp / this.grabbingCrew.maxHp,
+            this.yaw
           );
           this.instancedCrew.commitMatrices();
         }
@@ -2415,7 +2899,10 @@ export class NabranyEngine {
               this.elapsedTime,
               crew.phaseOffset,
               false,
-              'ALIVE'
+              'ALIVE',
+              crew.hasGatling,
+              crew.hp / crew.maxHp,
+              this.yaw
             );
           }
         }
@@ -2432,12 +2919,23 @@ export class NabranyEngine {
         this.updateCrewAndAliens(dt);
         this.updatePlayerGatling(dt);
 
+        if (this.phase === 'GO_TO_CAMERA_ROOM') {
+          this.preAttackSeconds = Math.max(0, this.preAttackSeconds - dt);
+          if (this.preAttackSeconds <= 0) {
+            this.beginCameraReveal();
+          }
+        }
+
         if (this.phase === 'LAUNCH_COUNTDOWN') {
           this.countdownSeconds = Math.max(0, this.countdownSeconds - dt);
           const ceilSec = Math.ceil(this.countdownSeconds);
           if (ceilSec < this.lastCountdownBeep && ceilSec > 0) {
             this.lastCountdownBeep = ceilSec;
             soundEngine.playCountdownBeep(ceilSec <= 10);
+            if (ceilSec <= 5 && !this.t5AudioStarted) {
+              this.t5AudioStarted = true;
+              soundEngine.playT5CountdownClip();
+            }
           }
           if (this.countdownSeconds <= 0) {
             const inPod =
@@ -2477,6 +2975,7 @@ export class NabranyEngine {
           this.phase === 'GRABBED' ? Math.sin(this.elapsedTime * 24) * 0.055 : 0;
       }
 
+      this.chatBubbles.update(dt);
       this.updateWorldEffects(dt);
       this.renderer.render(this.scene, this.camera);
 
@@ -2535,11 +3034,13 @@ export class NabranyEngine {
           title: 'Hyper-Transit to Nabrany 2-78 Planet',
           detail: 'Head north to the Bridge Viewport as the ship drops into orbit.',
         };
-      case 'GO_TO_CAMERA_ROOM':
+      case 'GO_TO_CAMERA_ROOM': {
+        const secsLeft = Math.max(0, Math.ceil(this.preAttackSeconds));
         return {
-          title: 'Inspect the Camera Room',
-          detail: 'Go to the West Wing Camera Room and interact with the Surveillance Console [E].',
+          title: 'Explore & Prepare Before Breach',
+          detail: `Attack begins in ${secsLeft}s — assemble a Gatling in the Armory or inspect Camera Console [E].`,
         };
+      }
       case 'CAMERA_REVEAL':
         return {
           title: 'Security Breach Detected',
@@ -2596,8 +3097,9 @@ export class NabranyEngine {
     let keyAlienActiveCount = 0;
     for (let k = 0; k < this.keyAliens.length; k++) {
       const ka = this.keyAliens[k];
-      if (ka.stunTimer > 0) continue;
+      if (ka.dead) continue;
       keyAlienActiveCount++;
+      if (ka.stunTimer > 0) continue;
       const d = ka.pos.distanceTo(this.playerPos);
       if (d < 14) {
         dangerProximity = Math.max(dangerProximity, 1 - d / 14);
@@ -2654,9 +3156,12 @@ export class NabranyEngine {
       objectiveTitle: obj.title,
       objectiveDetail: obj.detail,
       currentRoom: this.world.getRoomName(this.playerPos),
+      playerHealth: this.playerHealth,
+      playerMaxHealth: this.playerMaxHealth,
       stamina: this.stamina,
       pulseCooldown: this.pulseCooldown,
       pulseMaxCooldown: this.pulseMaxCooldown,
+      preAttackSeconds: this.preAttackSeconds,
       countdownSeconds: this.countdownSeconds,
       transitProgress: Math.min(1, this.transitTimer / 5.5),
       teleportProgress: Math.min(1, this.teleportTimer / 2.2),
@@ -2682,6 +3187,7 @@ export class NabranyEngine {
       gatlingMaxAmmo: this.gatlingMaxAmmo,
       gatlingReloading: this.gatlingReloadTimer > 0,
       transmissionAlert: this.transmissionAlert,
+      chatMessages: this.chatMessages,
       recentDeceased: this.recentDeceased,
       playerDeceased: this.playerDeceased,
       dangerProximity,
@@ -2712,6 +3218,7 @@ export class NabranyEngine {
 
     this.instancedCrew.dispose();
     this.instancedKeys.dispose();
+    this.chatBubbles.dispose();
     this.scene.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh || (obj as THREE.Line).isLine) {
         const renderable = obj as THREE.Mesh | THREE.Line;

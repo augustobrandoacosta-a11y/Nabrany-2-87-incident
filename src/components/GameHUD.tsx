@@ -6,14 +6,18 @@ import {
   Crosshair,
   Eye,
   Footprints,
+  Heart,
   KeyRound,
+  MessageSquare,
   Monitor,
   Radio,
   RotateCw,
+  Send,
   ShieldAlert,
   Smartphone,
   Volume2,
   VolumeX,
+  X,
   Zap,
 } from 'lucide-react';
 import { ControlMode, HudSnapshot } from '../game/types';
@@ -32,6 +36,8 @@ interface GameHUDProps {
   onAttemptEscape: () => void;
   onFireGatling: (firing: boolean) => void;
   onReloadGatling: () => void;
+  onSendChat: (message: string) => void;
+  onSetChatActive: (active: boolean) => void;
 }
 
 export const GameHUD: React.FC<GameHUDProps> = ({
@@ -47,9 +53,19 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onAttemptEscape,
   onFireGatling,
   onReloadGatling,
+  onSendChat,
+  onSetChatActive,
 }) => {
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [sprintLocked, setSprintLocked] = useState(false);
+  const [chatVisible, setChatVisible] = useState(true);
+  const [mobileChatOpen, setMobileChatOpen] = useState(false);
+  const [chatTyping, setChatTyping] = useState(false);
+  const [chatDraft, setChatDraft] = useState('');
+  const [lastSeenChatId, setLastSeenChatId] = useState(0);
+
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Virtual Joystick state
   const joyBaseRef = useRef<HTMLDivElement | null>(null);
@@ -60,15 +76,83 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   const lookPointerId = useRef<number | null>(null);
   const lastLookPos = useRef({ x: 0, y: 0 });
 
+  const isMobile = hud.controlMode === 'MOBILE';
+  const isGameActive =
+    hud.phase !== 'TITLE' && hud.phase !== 'DEAD' && hud.phase !== 'VICTORY';
+  const isChatShown = isMobile ? mobileChatOpen : chatVisible;
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const inInput =
+        targetEl instanceof HTMLInputElement || targetEl instanceof HTMLTextAreaElement;
+
+      if (e.code === 'Escape' && (chatTyping || (isMobile && mobileChatOpen))) {
+        e.preventDefault();
+        chatInputRef.current?.blur();
+        setChatTyping(false);
+        if (isMobile) setMobileChatOpen(false);
+        return;
+      }
+
+      if (inInput) return;
+
       if (e.code === 'KeyH') {
         setDockCollapsed((v) => !v);
+      } else if (
+        (e.key === '/' || e.code === 'Slash' || e.code === 'KeyT' || e.code === 'Enter') &&
+        isGameActive &&
+        hud.phase !== 'CAMERA_REVEAL' &&
+        hud.phase !== 'GRABBED' &&
+        hud.phase !== 'STABBING'
+      ) {
+        e.preventDefault();
+        if (isMobile) {
+          setMobileChatOpen(true);
+        } else {
+          setChatVisible(true);
+        }
+        setChatTyping(true);
+        window.setTimeout(() => {
+          chatInputRef.current?.focus();
+        }, 15);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [chatTyping, isMobile, mobileChatOpen, isGameActive, hud.phase]);
+
+  // Sync chat typing state with NabranyEngine so typing never moves/fires & releases pointer lock
+  useEffect(() => {
+    onSetChatActive(chatTyping && isGameActive);
+  }, [chatTyping, isGameActive, onSetChatActive]);
+
+  // Auto-blur chat typing during grab/stab/end screens so [Escape] struggle works immediately
+  useEffect(() => {
+    if (
+      hud.phase === 'GRABBED' ||
+      hud.phase === 'STABBING' ||
+      hud.phase === 'DEAD' ||
+      hud.phase === 'VICTORY' ||
+      hud.phase === 'TITLE'
+    ) {
+      chatInputRef.current?.blur();
+      setChatTyping(false);
+      setMobileChatOpen(false);
+    }
+  }, [hud.phase]);
+
+  // Auto-scroll chat feed when visible and mark messages read
+  useEffect(() => {
+    if (!isChatShown) return;
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+    const latest = hud.chatMessages[hud.chatMessages.length - 1];
+    if (latest && latest.id > lastSeenChatId) {
+      setLastSeenChatId(latest.id);
+    }
+  }, [isChatShown, hud.chatMessages, lastSeenChatId]);
 
   // Reset active touch pointer IDs whenever phase or control mode changes so
   // phase transitions (e.g. TELEPORTING -> inside spaceship) never orphan a pointerId.
@@ -100,9 +184,181 @@ export const GameHUD: React.FC<GameHUDProps> = ({
     return null;
   }
 
-  const isMobile = hud.controlMode === 'MOBILE';
+  const latestChatId = hud.chatMessages[hud.chatMessages.length - 1]?.id ?? 0;
+  const hasUnreadChat = !isChatShown && latestChatId > lastSeenChatId;
   const pulseReady = hud.pulseCooldown <= 0.01;
   const completedPods = hud.podTasks.filter((t) => t.completed).length;
+
+  const submitChat = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const trimmed = chatDraft.trim();
+    if (trimmed) {
+      onSendChat(trimmed);
+      setChatDraft('');
+    }
+    chatInputRef.current?.blur();
+    setChatTyping(false);
+  };
+
+  const toggleChatWindow = () => {
+    if (isMobile) {
+      setMobileChatOpen((v) => !v);
+    } else {
+      setChatVisible((v) => {
+        if (v) {
+          chatInputRef.current?.blur();
+          setChatTyping(false);
+        }
+        return !v;
+      });
+    }
+  };
+
+  const renderRobloxChatBox = (mobileMode: boolean) => (
+    <div
+      className={`pointer-events-auto flex flex-col rounded-md transition-colors ${
+        chatTyping
+          ? 'border border-white/20 bg-black/80 shadow-2xl'
+          : 'border border-white/10 bg-black/45 hover:bg-black/65'
+      } ${mobileMode ? 'w-full p-2.5' : 'w-72 sm:w-80 p-2'}`}
+    >
+      {mobileMode && (
+        <div className="mb-1.5 flex items-center justify-between border-b border-white/10 pb-1.5 text-xs font-semibold text-white">
+          <div className="flex items-center gap-1.5">
+            <MessageSquare className="h-3.5 w-3.5 text-sky-400" />
+            <span>Chat</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setChatTyping(false);
+              setMobileChatOpen(false);
+            }}
+            aria-label="Close Chat"
+            className="rounded px-1.5 py-0.5 text-xs text-slate-300 hover:bg-white/10 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <div
+        ref={chatScrollRef}
+        className="h-28 sm:h-32 overflow-y-auto space-y-1 pr-1 text-xs leading-snug"
+      >
+        {hud.chatMessages.length === 0 ? (
+          <div className="text-slate-300/80 drop-shadow-[0_1px_1px_rgba(0,0,0,0.9)]">
+            [System]: Press &apos;/&apos; or click below to chat with your crew.
+          </div>
+        ) : (
+          hud.chatMessages.map((msg) => {
+            const speakerClass =
+              msg.kind === 'PLAYER'
+                ? 'text-sky-300'
+                : msg.kind === 'PEACEFUL'
+                  ? 'text-teal-300'
+                  : msg.kind === 'CAM'
+                    ? 'text-emerald-300'
+                    : msg.kind === 'CHASE'
+                      ? 'text-amber-300'
+                      : msg.kind === 'POSSESS' || msg.kind === 'KILL'
+                        ? 'text-red-400'
+                        : 'text-slate-300';
+            return (
+              <div
+                key={msg.id}
+                className="break-words text-white drop-shadow-[0_1px_1px_rgba(0,0,0,0.9)]"
+              >
+                <span className={`font-bold ${speakerClass}`}>[{msg.speaker}]: </span>
+                <span>{msg.message}</span>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {chatTyping && (
+        <div className="mt-1.5 flex flex-wrap gap-1 border-t border-white/10 pt-1.5">
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onSendChat('Where are the Key monsters?');
+              chatInputRef.current?.blur();
+              setChatTyping(false);
+            }}
+            className="rounded bg-white/10 px-2 py-0.5 text-[11px] font-medium text-slate-100 hover:bg-white/20"
+          >
+            Keys?
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onSendChat('Rally on me! Need backup!');
+              chatInputRef.current?.blur();
+              setChatTyping(false);
+            }}
+            className="rounded bg-white/10 px-2 py-0.5 text-[11px] font-medium text-slate-100 hover:bg-white/20"
+          >
+            Rally!
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onSendChat('Escape pod status?');
+              chatInputRef.current?.blur();
+              setChatTyping(false);
+            }}
+            className="rounded bg-white/10 px-2 py-0.5 text-[11px] font-medium text-slate-100 hover:bg-white/20"
+          >
+            Pods?
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              onSendChat('Armory Gatling status?');
+              chatInputRef.current?.blur();
+              setChatTyping(false);
+            }}
+            className="rounded bg-white/10 px-2 py-0.5 text-[11px] font-medium text-slate-100 hover:bg-white/20"
+          >
+            Armory?
+          </button>
+        </div>
+      )}
+
+      <form onSubmit={submitChat} className="mt-1.5 flex items-center gap-1.5">
+        <input
+          ref={chatInputRef}
+          type="text"
+          value={chatDraft}
+          onFocus={() => setChatTyping(true)}
+          onBlur={() => setChatTyping(false)}
+          onChange={(e) => setChatDraft(e.target.value)}
+          maxLength={140}
+          placeholder={
+            mobileMode
+              ? 'Tap here to chat...'
+              : "To chat click here or press '/' key"
+          }
+          className="min-w-0 flex-1 rounded bg-black/55 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-300/75 focus:bg-black/80 focus:outline-none focus:ring-1 focus:ring-white/40"
+        />
+        {(chatTyping || mobileMode) && (
+          <button
+            type="submit"
+            onMouseDown={(e) => e.preventDefault()}
+            aria-label="Send chat"
+            className="flex items-center justify-center rounded bg-white/90 px-2.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-white shrink-0"
+          >
+            <Send className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </form>
+    </div>
+  );
 
   const updateJoystick = (clientX: number, clientY: number) => {
     const base = joyBaseRef.current;
@@ -181,12 +437,21 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           />
         )}
 
-      {/* Danger Proximity Screen Edge Vignette */}
-      {(hud.dangerProximity > 0.05 || hud.phase === 'GRABBED') && (
+      {/* Danger Proximity / Low Health Screen Edge Vignette */}
+      {(hud.dangerProximity > 0.05 || hud.phase === 'GRABBED' || hud.playerHealth <= 35) && (
         <div
           className="pointer-events-none fixed inset-0 transition-opacity duration-150"
           style={{
-            opacity: hud.phase === 'GRABBED' ? 0.92 : Math.min(0.85, hud.dangerProximity),
+            opacity:
+              hud.phase === 'GRABBED'
+                ? 0.92
+                : Math.min(
+                    0.85,
+                    Math.max(
+                      hud.dangerProximity,
+                      hud.playerHealth <= 35 ? (35 - hud.playerHealth) / 45 + 0.18 : 0
+                    )
+                  ),
             boxShadow: 'inset 0 0 110px 28px rgba(220, 38, 38, 0.78)',
           }}
         />
@@ -217,21 +482,71 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         />
       )}
 
-      {/* TOP ROW: Compact Objective Strip (Top-Left) + Launch Timer (Top-Center) + Mode & Audio (Top-Right) */}
+      {/* TOP ROW: Roblox Chat + Mission (Top-Left) + Launch Timer (Top-Center) + Mode & Audio (Top-Right) */}
       <div className="relative z-10 flex items-start justify-between gap-3">
-        {/* Top-Left Compact Mission & Crew Panel */}
-        <div className="pointer-events-auto max-w-[260px] sm:max-w-sm rounded-lg border border-slate-700/80 bg-[#090d16]/90 px-3.5 py-2.5 sm:px-4 sm:py-3 shadow-lg">
-          <div className="flex items-center gap-2 text-xs text-amber-400">
-            <span className="font-display font-semibold tracking-wider">NABRANY 2-78</span>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span className="truncate text-slate-300">{hud.currentRoom}</span>
-          </div>
-          <h2 className="mt-1 font-display text-sm sm:text-base font-bold text-slate-100">
-            {hud.objectiveTitle}
-          </h2>
-          <p className="mt-0.5 text-xs leading-relaxed text-slate-300">
-            {hud.objectiveDetail}
-          </p>
+        {/* Top-Left Column: Always-On Roblox Chat Window FIRST at top-left, Mission & Crew Panel below */}
+        <div className="flex flex-col items-start gap-2">
+          {/* Persistent Roblox-Style Chat Window (Top-Left, Computer Mode) */}
+          {!isMobile && chatVisible && renderRobloxChatBox(false)}
+
+          <div className="pointer-events-auto max-w-[260px] sm:max-w-xs rounded-lg border border-slate-700/80 bg-[#090d16]/90 px-3 py-2 sm:px-3.5 sm:py-2.5 shadow-lg">
+            <div className="flex items-center gap-2 text-xs text-amber-400">
+              <span className="font-display font-semibold tracking-wider">NABRANY 2-78</span>
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span className="truncate text-slate-300">{hud.currentRoom}</span>
+            </div>
+            <h2 className="mt-1 font-display text-sm sm:text-base font-bold text-slate-100">
+              {hud.objectiveTitle}
+            </h2>
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-300">
+              {hud.objectiveDetail}
+            </p>
+
+            {/* 1-Minute Pre-Attack Countdown */}
+            {(hud.phase === 'TRANSIT_TO_PLANET' || hud.phase === 'GO_TO_CAMERA_ROOM') && (
+              <div className="mt-1.5 flex items-center justify-between border-t border-slate-800 pt-1.5 text-xs">
+                <span className="font-medium text-sky-300">Time Before Attack</span>
+                <span className="font-mono-tabular font-bold text-amber-300">
+                  {(() => {
+                    const s = Math.max(0, Math.ceil(hud.preAttackSeconds));
+                    const mm = String(Math.floor(s / 60)).padStart(2, '0');
+                    const ss = String(s % 60).padStart(2, '0');
+                    return `${mm}:${ss}`;
+                  })()}
+                </span>
+              </div>
+            )}
+
+          {/* Player Health Bar (always visible in Computer & Mobile modes) */}
+          {(() => {
+            const hpPct = Math.max(
+              0,
+              Math.min(100, (hud.playerHealth / Math.max(1, hud.playerMaxHealth)) * 100)
+            );
+            const barColor =
+              hpPct > 55 ? 'bg-emerald-400' : hpPct > 25 ? 'bg-amber-400' : 'bg-red-500';
+            const textColor =
+              hpPct > 55 ? 'text-emerald-300' : hpPct > 25 ? 'text-amber-300' : 'text-red-400';
+            return (
+              <div className="mt-2 border-t border-slate-800 pt-2">
+                <div className="mb-1 flex items-center justify-between text-xs">
+                  <div className="flex items-center gap-1.5 font-semibold text-slate-200">
+                    <Heart className={`h-3.5 w-3.5 ${textColor}`} />
+                    <span>Suit Health</span>
+                  </div>
+                  <span className={`font-mono-tabular font-bold ${textColor}`}>
+                    {Math.ceil(hud.playerHealth)}/{hud.playerMaxHealth}
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full border border-slate-700/80 bg-slate-900">
+                  <div
+                    className={`h-full transition-all duration-150 ${barColor}`}
+                    style={{ width: `${hpPct}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Escape Pod Setup Checklist (only shown during Setup phase) */}
           {hud.phase === 'SETUP_ESCAPE_PODS' && (
@@ -320,6 +635,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
             </div>
           )}
+          </div>
         </div>
 
         {/* Top-Center: 30-Second Escape Pod Launch Countdown OR Warp Transit Progress */}
@@ -364,8 +680,28 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           </div>
         )}
 
-        {/* Top-Right Utilities: Control Mode Toggle + Audio Toggle */}
+        {/* Top-Right Utilities: Chat Toggle + Control Mode Toggle + Audio Toggle */}
         <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={toggleChatWindow}
+            aria-label={isChatShown ? 'Hide Chat' : 'Show Chat'}
+            className={`relative flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              isChatShown
+                ? 'border-sky-400 bg-sky-500 text-slate-950'
+                : 'border-slate-700/80 bg-[#090d16]/90 text-slate-200 hover:border-sky-500/60 hover:text-white'
+            }`}
+          >
+            <MessageSquare className={`h-4 w-4 ${isChatShown ? 'text-slate-950' : 'text-sky-400'}`} />
+            <span>{isMobile ? 'Chat' : isChatShown ? 'Chat On' : 'Chat Off'}</span>
+            {hasUnreadChat && (
+              <span
+                aria-label="Unread chat message"
+                className="h-2 w-2 rounded-full bg-amber-400"
+              />
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => onSetControlMode(isMobile ? 'COMPUTER' : 'MOBILE')}
@@ -426,11 +762,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                         speaker: 'text-sky-400',
                         msg: 'text-slate-100',
                       }
-                    : {
-                        box: 'border-red-500/75 bg-[#18080b]/95',
-                        speaker: 'text-red-400',
-                        msg: 'text-amber-200',
-                      };
+                    : kind === 'PLAYER'
+                      ? {
+                          box: 'border-amber-400/85 bg-[#151006]/95',
+                          speaker: 'text-sky-300',
+                          msg: 'text-amber-200',
+                        }
+                      : {
+                          box: 'border-red-500/75 bg-[#18080b]/95',
+                          speaker: 'text-red-400',
+                          msg: 'text-amber-200',
+                        };
           return (
             <div className={`max-w-lg rounded-lg border px-5 py-2.5 text-center shadow-xl ${style.box}`}>
               <div className={`flex items-center justify-center gap-2 text-xs font-semibold ${style.speaker}`}>
@@ -570,6 +912,12 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           hud.phase !== 'STABBING' && (
             <div className="flex flex-col items-center gap-3">
               <div className="h-2 w-2 rounded-full border border-white/80 bg-white/30" />
+
+              {hud.playerHasGatling && hud.gatlingReloading && (
+                <div className="rounded border border-amber-400/80 bg-[#151006]/90 px-3 py-1 font-display text-xs font-extrabold tracking-widest text-amber-300 shadow-lg">
+                  RELOADING
+                </div>
+              )}
 
               {hud.interactPrompt && (
                 <button
@@ -793,7 +1141,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     <span className="font-semibold text-amber-300">Gatling</span>
                     <span className="font-mono-tabular font-semibold text-slate-200">
                       {hud.gatlingReloading
-                        ? 'Reloading...'
+                        ? 'RELOADING'
                         : `${hud.gatlingAmmo}/${hud.gatlingMaxAmmo}`}
                     </span>
                   </div>
@@ -811,6 +1159,8 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 <span>Shift Sprint</span>
                 <span aria-hidden="true">·</span>
                 <span>E Interact</span>
+                <span aria-hidden="true">·</span>
+                <span>/ Chat</span>
                 {hud.playerHasGatling && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -820,6 +1170,13 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Mobile Roblox-Style Chat Overlay (Top-Left) */}
+      {isMobile && mobileChatOpen && (
+        <div className="fixed top-3 left-3 z-30 w-72 max-w-[calc(100vw-1.5rem)]">
+          {renderRobloxChatBox(true)}
         </div>
       )}
     </div>
